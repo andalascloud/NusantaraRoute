@@ -1,0 +1,6 @@
+{
+  "name": "NusantaraRoute",
+  "description": "Web API mesin perutean OpenStreetMap (.osm.pbf) kompatibel OpenRouteService v2 untuk Directions, Matrix, Isochrones, Optimization, Geocode & POI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

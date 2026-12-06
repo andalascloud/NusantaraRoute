@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+data/pbf/*
+!data/pbf/.gitkeep
+data/index/*
+!data/index/.gitkeep
+data/tmp/*
+!data/tmp/.gitkeep
+data/compile-status.json
+data/admin-auth.json

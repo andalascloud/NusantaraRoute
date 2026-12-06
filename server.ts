@@ -1,0 +1,1244 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import multer from 'multer';
+import { createServer as createViteServer } from 'vite';
+import { apiKeyStore } from './server/apiKeyStore.ts';
+import {
+  extractBearerToken,
+  getAdminAuthStatus,
+  loginAdminPassword,
+  requireAdminAuth,
+  requireAdminOrApiKey,
+  resolveRequestAuthContext,
+  revokeAdminToken,
+  setupAdminPassword,
+  verifyAdminToken,
+  type RequestAuthContext,
+} from './server/auth.ts';
+import { customOverlayStore } from './server/customOverlayStore.ts';
+import { BASE_PBF_DIR, datasetManager } from './server/datasetManager.ts';
+import { queryPois, reverseGeocode, searchGeocode } from './server/engine/geocodePois.ts';
+import { computeDirections, computeMatrix } from './server/engine/graphRouter.ts';
+import { computeIsochrones } from './server/engine/isochrones.ts';
+import { solveOptimization } from './server/engine/vrpSolver.ts';
+import { normalizeApiRoute, requestStatsStore } from './server/requestStatsStore.ts';
+import { buildSpatialV1Router } from './server/spatialApiRouter.ts';
+import type { BoundingBox, OrsProfile } from './server/types.ts';
+
+const PORT = 3000;
+
+const QGIS_PROFILE_ALIASES: Record<string, OrsProfile> = {
+  'driving-car': 'driving-car',
+  'driving-hgv': 'driving-hgv',
+  'cycling-regular': 'cycling-regular',
+  'cycling-road': 'cycling-regular',
+  'cycling-mountain': 'cycling-regular',
+  'cycling-electric': 'cycling-regular',
+  'foot-walking': 'foot-walking',
+  'foot-hiking': 'foot-walking',
+  wheelchair: 'foot-walking',
+};
+
+function assertProfile(raw: string): OrsProfile {
+  const mapped = QGIS_PROFILE_ALIASES[raw];
+  if (!mapped) {
+    throw new Error(
+      `Profil "${raw}" tidak didukung. Gunakan salah satu dari: ${Object.keys(QGIS_PROFILE_ALIASES).join(', ')}.`,
+    );
+  }
+  return mapped;
+}
+
+function getEngineVersion(): string {
+  return datasetManager.getStorageStatus().storageMode === 'postgres-pgrouting'
+    ? '8.1.0-nusantararoute-pgrouting'
+    : '8.1.0-nusantararoute-csr';
+}
+
+function sendOrsError(res: express.Response, status: number, code: number, message: string) {
+  res.status(status).json({
+    error: {
+      code,
+      message,
+    },
+    info: {
+      engine: { version: getEngineVersion() },
+      timestamp: Date.now(),
+    },
+  });
+}
+
+function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router {
+  const router = express.Router();
+
+  // Wildcard CORS strictly for open ORS v2 / QGIS ORS Tools endpoints
+  router.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, X-Requested-With, Origin, User-Agent, x-api-key',
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  if (options.isSubMount) {
+    router.get('/', (_req, res) => {
+      const graph = datasetManager.getActiveGraph();
+      res.json({
+        status: 'ready',
+        service: 'NusantaraRoute ORS v2',
+        engine: { version: getEngineVersion() },
+        dataset: graph.metadata.id,
+      });
+    });
+  }
+
+  const sendHealth = (_req: express.Request, res: express.Response) => {
+    res.json({ status: 'ready' });
+  };
+  router.get('/v2/health', sendHealth);
+  router.get('/health', sendHealth);
+
+  const sendStatus = (_req: express.Request, res: express.Response) => {
+    const graph = datasetManager.getActiveGraph();
+    res.json({
+      engine: {
+        version: getEngineVersion(),
+        build_date: graph.metadata.loadedAt,
+      },
+      storage: datasetManager.getStorageStatus(),
+      services: ['routing', 'isochrones', 'matrix', 'snap', 'optimization', 'geocode', 'pois'],
+      languages: ['id', 'en'],
+      profiles: Object.keys(QGIS_PROFILE_ALIASES).reduce<Record<string, unknown>>((acc, p) => {
+        acc[p] = {
+          profiles: p,
+          creation_date: graph.metadata.loadedAt,
+          limits: {
+            maximum_waypoints: 50,
+            maximum_routes: 1,
+          },
+        };
+        return acc;
+      }, {}),
+      dataset: graph.metadata,
+    });
+  };
+  router.get('/v2/status', sendStatus);
+  router.get('/status', sendStatus);
+
+  // 1. Directions
+  const handleDirectionsGet = async (req: express.Request, res: express.Response) => {
+    try {
+      const profile = assertProfile(req.params.profile);
+      const startStr = String(req.query.start || '');
+      const endStr = String(req.query.end || '');
+      const parsePair = (s: string): [number, number] => {
+        const parts = s.split(',').map((n) => Number(n.trim()));
+        if (parts.length !== 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+          throw new Error('Parameter query start dan end wajib berformat "lon,lat".');
+        }
+        return [parts[0], parts[1]];
+      };
+      const result = await computeDirections(
+        datasetManager.getActiveGraph(),
+        profile,
+        {
+          coordinates: [parsePair(startStr), parsePair(endStr)],
+          language: typeof req.query.language === 'string' ? req.query.language : 'id',
+        },
+        'geojson',
+      );
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 2000, (err as Error).message);
+    }
+  };
+  router.get('/v2/directions/:profile', handleDirectionsGet);
+  router.get('/v2/directions/:profile/geojson', handleDirectionsGet);
+
+  function escapeXml(str: string): string {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  const handleDirectionsPost = (format: 'json' | 'geojson' | 'gpx') => {
+    return async (req: express.Request, res: express.Response) => {
+      try {
+        const profile = assertProfile(req.params.profile);
+        const result = await computeDirections(
+          datasetManager.getActiveGraph(),
+          profile,
+          req.body ?? {},
+          format === 'gpx' ? 'geojson' : format,
+        );
+        if (format === 'gpx') {
+          const fc = result as {
+            features?: Array<{
+              geometry?: { coordinates?: [number, number][] };
+              properties?: {
+                segments?: Array<{
+                  steps?: Array<{
+                    instruction?: string;
+                    name?: string;
+                    way_points?: [number, number];
+                  }>;
+                }>;
+              };
+            }>;
+          };
+          const feat = fc.features?.[0];
+          const coords = feat?.geometry?.coordinates ?? [];
+          const steps = feat?.properties?.segments?.flatMap((s) => s.steps ?? []) ?? [];
+          const rtepts = steps
+            .map((st) => {
+              const wpIdx = st.way_points?.[0] ?? 0;
+              const pt = coords[wpIdx];
+              if (!pt) return '';
+              return `    <rtept lat="${pt[1]}" lon="${pt[0]}"><name>${escapeXml(st.name || '-')}</name><desc>${escapeXml(st.instruction || '')}</desc></rtept>`;
+            })
+            .filter(Boolean)
+            .join('\n');
+          const trkpts = coords
+            .map(([lon, lat]) => `      <trkpt lat="${lat}" lon="${lon}"/>`)
+            .join('\n');
+          const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="NusantaraRoute" xmlns="http://www.topografix.com/GPX/1/1">\n  <metadata><name>NusantaraRoute ${escapeXml(profile)}</name><time>${new Date().toISOString()}</time></metadata>\n  <rte>\n    <name>${escapeXml(profile)}</name>\n${rtepts}\n  </rte>\n  <trk>\n    <name>Route Track</name>\n    <trkseg>\n${trkpts}\n    </trkseg>\n  </trk>\n</gpx>`;
+          res.setHeader('Content-Type', 'application/gpx+xml; charset=utf-8');
+          res.send(gpx);
+          return;
+        }
+        if (format === 'geojson') {
+          res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        }
+        res.json(result);
+      } catch (err) {
+        sendOrsError(res, 400, 2003, (err as Error).message);
+      }
+    };
+  };
+
+  router.post('/v2/directions/:profile', handleDirectionsPost('json'));
+  router.post('/v2/directions/:profile/json', handleDirectionsPost('json'));
+  router.post('/v2/directions/:profile/geojson', handleDirectionsPost('geojson'));
+  router.post('/v2/directions/:profile/gpx', handleDirectionsPost('gpx'));
+
+  // 1b. Export (/v2/export/{profile}, /json, /topojson)
+  const handleExport = (format: 'json' | 'topojson') => {
+    return async (req: express.Request, res: express.Response) => {
+      try {
+        const profile = assertProfile(req.params.profile);
+        const graph = datasetManager.getActiveGraph();
+        const body = req.body ?? {};
+        let bbox: BoundingBox | undefined;
+        if (Array.isArray(body.bbox)) {
+          if (
+            body.bbox.length === 2 &&
+            Array.isArray(body.bbox[0]) &&
+            Array.isArray(body.bbox[1])
+          ) {
+            const minLon = Number(body.bbox[0][0]);
+            const minLat = Number(body.bbox[0][1]);
+            const maxLon = Number(body.bbox[1][0]);
+            const maxLat = Number(body.bbox[1][1]);
+            if ([minLon, minLat, maxLon, maxLat].every((n) => Number.isFinite(n))) {
+              bbox = { minLon, minLat, maxLon, maxLat };
+            }
+          } else if (body.bbox.length === 4) {
+            const nums = body.bbox.map((n: unknown) => Number(n));
+            if (nums.every((n: number) => Number.isFinite(n))) {
+              bbox = { minLon: nums[0], minLat: nums[1], maxLon: nums[2], maxLat: nums[3] };
+            }
+          }
+        }
+        if (!bbox) {
+          const [cLon, cLat] = graph.metadata.center;
+          bbox = {
+            minLon: cLon - 0.05,
+            minLat: cLat - 0.05,
+            maxLon: cLon + 0.05,
+            maxLat: cLat + 0.05,
+          };
+        }
+
+        const network = await graph.getNetworkGeoJson(bbox, 4000);
+        const nodeIdByCoord = new Map<string, number>();
+        const nodes: { nodeId: number; location: [number, number] }[] = [];
+        const edges: {
+          fromId: number;
+          toId: number;
+          weight: number;
+          extra: Record<string, unknown>;
+        }[] = [];
+        const arcs: [number, number][][] = [];
+        const geometries: Record<string, unknown>[] = [];
+
+        const getOrAddNode = (lon: number, lat: number): number => {
+          const key = `${lon.toFixed(6)},${lat.toFixed(6)}`;
+          const existing = nodeIdByCoord.get(key);
+          if (existing !== undefined) return existing;
+          const id = nodes.length + 1;
+          nodeIdByCoord.set(key, id);
+          nodes.push({ nodeId: id, location: [Number(lon.toFixed(6)), Number(lat.toFixed(6))] });
+          return id;
+        };
+
+        for (const feat of network.features) {
+          const geom = feat.geometry as { coordinates?: [number, number][] } | undefined;
+          const props = (feat.properties as Record<string, unknown>) ?? {};
+          const coords = geom?.coordinates;
+          if (!coords || coords.length < 2) continue;
+          const hw = String(props.highway ?? '');
+          if (profile === 'driving-car' && (hw === 'footway' || hw === 'steps' || hw === 'cycleway')) {
+            continue;
+          }
+          if (profile === 'foot-walking' && hw === 'motorway') {
+            continue;
+          }
+          const startPt = coords[0];
+          const endPt = coords[coords.length - 1];
+          const fromId = getOrAddNode(startPt[0], startPt[1]);
+          const toId = getOrAddNode(endPt[0], endPt[1]);
+          const arcIdx = arcs.length;
+          arcs.push(coords);
+          geometries.push({
+            type: 'LineString',
+            arcs: [arcIdx],
+            properties: props,
+          });
+          edges.push({
+            fromId,
+            toId,
+            weight: 1,
+            extra: props,
+          });
+        }
+
+        if (format === 'topojson') {
+          res.json({
+            type: 'Topology',
+            bbox: [bbox.minLon, bbox.minLat, bbox.maxLon, bbox.maxLat],
+            objects: {
+              network: {
+                type: 'GeometryCollection',
+                geometries,
+              },
+            },
+            arcs,
+          });
+          return;
+        }
+
+        res.json({
+          nodes,
+          edges,
+          nodesCount: nodes.length,
+          edgesCount: edges.length,
+          metadata: {
+            attribution: 'openrouteservice.org | OpenStreetMap contributors',
+            service: 'export',
+            profile,
+            timestamp: Date.now(),
+            bbox,
+            engine: {
+              version: getEngineVersion(),
+              build_date: graph.metadata.loadedAt,
+              graph_date: graph.metadata.loadedAt,
+            },
+          },
+        });
+      } catch (err) {
+        sendOrsError(res, 400, 7003, (err as Error).message);
+      }
+    };
+  };
+  router.post('/v2/export/:profile', handleExport('json'));
+  router.post('/v2/export/:profile/json', handleExport('json'));
+  router.post('/v2/export/:profile/topojson', handleExport('topojson'));
+
+  // 2. Matrix
+  const handleMatrix = async (req: express.Request, res: express.Response) => {
+    try {
+      const profile = assertProfile(req.params.profile);
+      const result = await computeMatrix(datasetManager.getActiveGraph(), profile, req.body ?? {});
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 6003, (err as Error).message);
+    }
+  };
+  router.post('/v2/matrix/:profile', handleMatrix);
+  router.post('/v2/matrix/:profile/json', handleMatrix);
+
+  // 3. Isochrones
+  const handleIsochrones = async (req: express.Request, res: express.Response) => {
+    try {
+      const profile = assertProfile(req.params.profile);
+      const result = await computeIsochrones(datasetManager.getActiveGraph(), profile, req.body ?? {});
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 3003, (err as Error).message);
+    }
+  };
+  router.post('/v2/isochrones/:profile', handleIsochrones);
+  router.post('/v2/isochrones/:profile/json', handleIsochrones);
+  router.post('/v2/isochrones/:profile/geojson', handleIsochrones);
+
+  // 3b. Snap (used by QGIS ORS Tools v2.0+)
+  const handleSnap = (format: 'json' | 'geojson') => {
+    return async (req: express.Request, res: express.Response) => {
+      try {
+        const profile = assertProfile(req.params.profile);
+        const body = req.body ?? {};
+        const locations = body.locations;
+        if (!Array.isArray(locations) || locations.length === 0 || locations.length > 5000) {
+          throw new Error('Parameter locations wajib berupa daftar koordinat [lon, lat].');
+        }
+        const rawRadius = Number(body.radius);
+        const maxRadiusM = Number.isFinite(rawRadius) && rawRadius > 0 ? rawRadius : 5000;
+        const graph = datasetManager.getActiveGraph();
+
+        const snappedResults: (
+          | { location: [number, number]; name: string; snapped_distance: number }
+          | null
+        )[] = [];
+
+        for (let i = 0; i < locations.length; i++) {
+          const pt = locations[i];
+          if (!Array.isArray(pt) || pt.length < 2) {
+            snappedResults.push(null);
+            continue;
+          }
+          const lon = Number(pt[0]);
+          const lat = Number(pt[1]);
+          if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+            snappedResults.push(null);
+            continue;
+          }
+          const snap = await graph.snapToNearestNode(lon, lat, profile);
+          if (!snap || snap.distanceMeters > maxRadiusM) {
+            snappedResults.push(null);
+            continue;
+          }
+          const node = await graph.getNode(snap.nodeIndex);
+          const edges = await graph.getEdges(snap.nodeIndex);
+          const firstNamed = edges.find((e) => e.name && e.name !== 'Jalan Tanpa Nama');
+          snappedResults.push({
+            location: [Number(node.lon.toFixed(6)), Number(node.lat.toFixed(6))],
+            name: firstNamed?.name ?? '',
+            snapped_distance: Number(snap.distanceMeters.toFixed(2)),
+          });
+        }
+
+        const metadata = {
+          attribution: 'openrouteservice.org | OpenStreetMap contributors',
+          service: 'snap',
+          timestamp: Date.now(),
+          query: {
+            locations,
+            profile,
+            format,
+            radius: maxRadiusM,
+            ...(body.id !== undefined ? { id: body.id } : {}),
+          },
+          engine: {
+            version: getEngineVersion(),
+            build_date: graph.metadata.loadedAt,
+            graph_date: graph.metadata.loadedAt,
+          },
+        };
+
+        if (format === 'geojson') {
+          res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+          const features = snappedResults.map((item, idx) =>
+            item
+              ? {
+                  type: 'Feature',
+                  geometry: { type: 'Point', coordinates: item.location },
+                  properties: {
+                    source_id: idx,
+                    name: item.name,
+                    snapped_distance: item.snapped_distance,
+                  },
+                }
+              : {
+                  type: 'Feature',
+                  geometry: null,
+                  properties: { source_id: idx },
+                },
+          );
+          res.json({ type: 'FeatureCollection', features, metadata });
+          return;
+        }
+
+        res.json({ locations: snappedResults, metadata });
+      } catch (err) {
+        sendOrsError(res, 400, 8003, (err as Error).message);
+      }
+    };
+  };
+  router.post('/v2/snap/:profile', handleSnap('json'));
+  router.post('/v2/snap/:profile/json', handleSnap('json'));
+  router.post('/v2/snap/:profile/geojson', handleSnap('geojson'));
+
+  // 4. Optimization (VRP)
+  const handleOptimization = async (req: express.Request, res: express.Response) => {
+    try {
+      const result = await solveOptimization(datasetManager.getActiveGraph(), req.body ?? {});
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 5003, (err as Error).message);
+    }
+  };
+  router.post('/optimization', handleOptimization);
+  router.post('/v2/optimization', handleOptimization);
+  router.post('/vroom/v0', handleOptimization);
+
+  // 5. Geocode (ORS / Pelias v1 Search, Autocomplete, Structured, Reverse)
+  const handleGeocodeSearch = async (req: express.Request, res: express.Response) => {
+    try {
+      const text = String(req.query.text ?? req.body?.text ?? '').trim();
+      const graph = datasetManager.getActiveGraph();
+      if (!text) {
+        res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        res.json({
+          geocoding: {
+            version: '0.2',
+            attribution: 'openrouteservice.org | OpenStreetMap contributors',
+            query: { text: '', size: 10 },
+            timestamp: Date.now(),
+          },
+          type: 'FeatureCollection',
+          features: [],
+          bbox: [
+            graph.metadata.bbox.minLon,
+            graph.metadata.bbox.minLat,
+            graph.metadata.bbox.maxLon,
+            graph.metadata.bbox.maxLat,
+          ],
+        });
+        return;
+      }
+      const size = Number(req.query.size ?? req.body?.size ?? 10);
+      const rawFocusLon = req.query['focus.point.lon'] ?? req.body?.['focus.point.lon'];
+      const rawFocusLat = req.query['focus.point.lat'] ?? req.body?.['focus.point.lat'];
+      const parsedFocusLon = rawFocusLon !== undefined && rawFocusLon !== '' ? Number(rawFocusLon) : NaN;
+      const parsedFocusLat = rawFocusLat !== undefined && rawFocusLat !== '' ? Number(rawFocusLat) : NaN;
+      const focusLon = Number.isFinite(parsedFocusLon) ? parsedFocusLon : undefined;
+      const focusLat = Number.isFinite(parsedFocusLat) ? parsedFocusLat : undefined;
+      const layersRaw = req.query.layers
+        ? String(req.query.layers)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+      const result = await searchGeocode(graph, text, {
+        size: Number.isFinite(size) ? size : 10,
+        focusLon,
+        focusLat,
+        layers: layersRaw,
+      });
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 4001, (err as Error).message);
+    }
+  };
+  const handleGeocodeStructured = async (req: express.Request, res: express.Response) => {
+    const parts = [
+      req.query.address ?? req.body?.address,
+      req.query.neighbourhood ?? req.body?.neighbourhood,
+      req.query.borough ?? req.body?.borough,
+      req.query.locality ?? req.body?.locality,
+      req.query.county ?? req.body?.county,
+      req.query.region ?? req.body?.region,
+      req.query.country ?? req.body?.country,
+      req.query.text ?? req.body?.text,
+    ]
+      .map((v) => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean);
+    req.query.text = parts.join(' ');
+    return handleGeocodeSearch(req, res);
+  };
+  router.get('/geocode/search', handleGeocodeSearch);
+  router.post('/geocode/search', handleGeocodeSearch);
+  router.get('/v2/geocode/search', handleGeocodeSearch);
+  router.post('/v2/geocode/search', handleGeocodeSearch);
+  router.get('/geocode/search/structured', handleGeocodeStructured);
+  router.post('/geocode/search/structured', handleGeocodeStructured);
+  router.get('/v2/geocode/search/structured', handleGeocodeStructured);
+  router.post('/v2/geocode/search/structured', handleGeocodeStructured);
+  router.get('/geocode/autocomplete', handleGeocodeSearch);
+  router.post('/geocode/autocomplete', handleGeocodeSearch);
+  router.get('/v2/geocode/autocomplete', handleGeocodeSearch);
+  router.post('/v2/geocode/autocomplete', handleGeocodeSearch);
+  router.get('/pelias/v1/search', handleGeocodeSearch);
+  router.post('/pelias/v1/search', handleGeocodeSearch);
+  router.get('/pelias/v1/autocomplete', handleGeocodeSearch);
+  router.post('/pelias/v1/autocomplete', handleGeocodeSearch);
+  router.get('/pelias/v1/search/structured', handleGeocodeStructured);
+  router.post('/pelias/v1/search/structured', handleGeocodeStructured);
+
+  const handleGeocodeReverse = async (req: express.Request, res: express.Response) => {
+    try {
+      const lon = Number(req.query['point.lon'] ?? req.query.lon ?? req.body?.['point.lon']);
+      const lat = Number(req.query['point.lat'] ?? req.query.lat ?? req.body?.['point.lat']);
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+        throw new Error('Parameter point.lon dan point.lat wajib berupa koordinat valid.');
+      }
+      const size = Number(req.query.size ?? req.body?.size ?? 5);
+      const radiusKm = Number(req.query['boundary.circle.radius'] ?? req.body?.['boundary.circle.radius'] ?? 3);
+      const result = await reverseGeocode(datasetManager.getActiveGraph(), lon, lat, {
+        size: Number.isFinite(size) ? size : 5,
+        radiusKm: Number.isFinite(radiusKm) ? radiusKm : 3,
+      });
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 4002, (err as Error).message);
+    }
+  };
+  router.get('/geocode/reverse', handleGeocodeReverse);
+  router.post('/geocode/reverse', handleGeocodeReverse);
+  router.get('/v2/geocode/reverse', handleGeocodeReverse);
+  router.post('/v2/geocode/reverse', handleGeocodeReverse);
+  router.get('/pelias/v1/reverse', handleGeocodeReverse);
+  router.post('/pelias/v1/reverse', handleGeocodeReverse);
+
+  // 6. POIs (ORS + OpenPOIService v0)
+  const handlePois = async (req: express.Request, res: express.Response) => {
+    try {
+      const result = await queryPois(datasetManager.getActiveGraph(), req.body ?? { request: 'pois' });
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(result);
+    } catch (err) {
+      sendOrsError(res, 400, 4003, (err as Error).message);
+    }
+  };
+  router.post('/pois', handlePois);
+  router.post('/v2/pois', handlePois);
+  router.post('/openpoiservice/v0/pois', handlePois);
+
+  if (options.isSubMount) {
+    router.use((req, res) => {
+      sendOrsError(res, 404, 404, `Endpoint ORS tidak ditemukan: ${req.method} ${req.originalUrl}`);
+    });
+  }
+
+  return router;
+}
+
+async function startServer() {
+  await datasetManager.init();
+
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+
+  // Normalize duplicate slashes and accidental /v2/v2 prefix from custom QGIS Base URLs
+  app.use((req, _res, next) => {
+    const qIdx = req.url.indexOf('?');
+    const rawPath = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+    const query = qIdx >= 0 ? req.url.slice(qIdx) : '';
+    let cleanPath = rawPath.replace(/\/{2,}/g, '/');
+    cleanPath = cleanPath.replace(/^\/ors\/openrouteservice(\/|$)/, '/openrouteservice$1');
+    cleanPath = cleanPath.replace(/^\/openrouteservice\/openrouteservice(\/|$)/, '/openrouteservice$1');
+    cleanPath = cleanPath.replace(/^\/openrouteservice\/v2\/v2(\/|$)/, '/openrouteservice/v2$1');
+    cleanPath = cleanPath.replace(/^\/ors\/v2\/v2(\/|$)/, '/ors/v2$1');
+    cleanPath = cleanPath.replace(/^\/v2\/v2(\/|$)/, '/v2$1');
+    if (cleanPath !== rawPath) {
+      req.url = cleanPath + query;
+    }
+    next();
+  });
+
+  // Persistent API request telemetry middleware (all API & ORS routes)
+  app.use((req, res, next) => {
+    const routeMeta = normalizeApiRoute(req.method, req.originalUrl || req.url);
+    if (!routeMeta) {
+      next();
+      return;
+    }
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const existingCtx = res.locals.authContext as RequestAuthContext | undefined;
+      const resolvedCtx = existingCtx ?? resolveRequestAuthContext(req);
+      if (!existingCtx && resolvedCtx.kind === 'api_key' && resolvedCtx.apiKeyId) {
+        apiKeyStore.recordUsage(resolvedCtx.apiKeyId);
+      }
+      requestStatsStore.record({
+        method: req.method,
+        endpointKey: routeMeta.endpointKey,
+        category: routeMeta.category,
+        statusCode: res.statusCode,
+        durationMs: elapsedMs,
+        authKind: resolvedCtx.kind,
+      });
+    });
+    next();
+  });
+
+  const upload = multer({
+    dest: datasetManager.getTempDir(),
+    limits: {
+      fileSize: 25 * 1024 * 1024, // 25 MB max HTTP browser upload; larger files placed in data/pbf/
+    },
+  });
+
+  // Public ORS v2, OpenPOIService, VROOM, and Pelias endpoints (open for QGIS ORS Tools)
+  app.use('/openrouteservice', buildOrsRouter({ isSubMount: true }));
+  app.use('/ors', buildOrsRouter({ isSubMount: true }));
+  app.use('/', buildOrsRouter({ isSubMount: false }));
+  app.use(['/v2', '/pelias', '/openpoiservice', '/vroom'], (req, res) => {
+    sendOrsError(res, 404, 404, `Endpoint ORS tidak ditemukan: ${req.method} ${req.originalUrl}`);
+  });
+
+  // Admin Auth endpoints (no wildcard CORS)
+  app.get('/api/auth/status', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      const status = await getAdminAuthStatus(token);
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/setup', async (req, res) => {
+    try {
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const clientKey = req.ip || 'local';
+      const issued = await setupAdminPassword(password, clientKey);
+      res.status(201).json(issued);
+    } catch (err) {
+      const msg = (err as Error).message;
+      const code = msg.includes('sudah') ? 409 : 400;
+      res.status(code).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const clientKey = req.ip || 'local';
+      const issued = await loginAdminPassword(password, clientKey);
+      res.json(issued);
+    } catch (err) {
+      res.status(401).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    revokeAdminToken(extractBearerToken(req));
+    res.json({ ok: true });
+  });
+
+  // Dataset public metadata for Map Console + full admin fields when Bearer token is valid
+  app.get('/api/datasets', async (req, res) => {
+    const token = extractBearerToken(req);
+    const isAdmin = verifyAdminToken(token) !== null;
+    const activeGraph = datasetManager.getActiveGraph();
+    const datasets = await datasetManager.listDatasets();
+    const activeSamplePoints = await activeGraph.getSamplePoints();
+
+    if (!isAdmin) {
+      res.json({
+        active: {
+          ...activeGraph.metadata,
+          samplePoints: activeSamplePoints,
+        },
+        datasets,
+        storage: datasetManager.getStorageStatus(),
+      });
+      return;
+    }
+
+    const localFiles = await datasetManager.scanLocalPbfFiles();
+    res.json({
+      active: {
+        ...activeGraph.metadata,
+        samplePoints: activeSamplePoints,
+      },
+      datasets,
+      localFiles,
+      compileStatus: datasetManager.getCompileStatus(),
+      pbfDirectory: BASE_PBF_DIR,
+      storage: datasetManager.getStorageStatus(),
+    });
+  });
+
+  // Protected dataset management & compilation routes
+  app.get('/api/datasets/local-files', requireAdminAuth, async (_req, res) => {
+    const localFiles = await datasetManager.scanLocalPbfFiles();
+    res.json({
+      pbfDirectory: BASE_PBF_DIR,
+      localFiles,
+    });
+  });
+
+  app.post('/api/datasets/compile-local', requireAdminAuth, async (req, res) => {
+    try {
+      const filename = typeof req.body?.filename === 'string' ? req.body.filename : '';
+      const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+      if (!filename) {
+        res.status(400).json({ error: 'Parameter filename wajib diisi.' });
+        return;
+      }
+      const status = await datasetManager.startCompileLocalFile(filename, name);
+      res.status(202).json({ status });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/datasets/compile-status', requireAdminAuth, (_req, res) => {
+    res.json({ status: datasetManager.getCompileStatus() });
+  });
+
+  app.get('/api/datasets/active/network', async (req, res) => {
+    try {
+      let bbox: BoundingBox | undefined;
+      if (typeof req.query.bbox === 'string') {
+        const parts = req.query.bbox.split(',').map((n) => Number(n.trim()));
+        if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+          bbox = {
+            minLon: parts[0],
+            minLat: parts[1],
+            maxLon: parts[2],
+            maxLat: parts[3],
+          };
+        }
+      }
+      const geojson = await datasetManager.getActiveNetworkGeoJson(bbox);
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(geojson);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/datasets/sample/download', (req, res) => {
+    const kind = req.query.kind === 'interisland' ? 'interisland' : 'jakarta';
+    const filePath = datasetManager.getSampleFilePath(kind);
+    const filename =
+      kind === 'interisland' ? 'nusantara-lintas-pulau.osm.pbf' : 'jakarta-pusat.osm.pbf';
+    res.download(filePath, filename);
+  });
+
+  app.post('/api/datasets/upload', requireAdminAuth, upload.single('file'), async (req, res) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Tidak ada file .osm.pbf yang diunggah.' });
+      return;
+    }
+    try {
+      const customName = typeof req.body?.name === 'string' ? req.body.name : undefined;
+      const metadata = await datasetManager.uploadAndActivate(
+        file.path,
+        file.originalname,
+        customName,
+      );
+      res.status(201).json({ dataset: metadata });
+    } catch (err) {
+      await fs.promises.unlink(file.path).catch(() => undefined);
+      res.status(400).json({
+        error: (err as Error).message || 'Gagal mengurai file .osm.pbf.',
+      });
+    }
+  });
+
+  app.post('/api/datasets/:id/activate', requireAdminAuth, async (req, res) => {
+    try {
+      const metadata = await datasetManager.activateDataset(req.params.id);
+      res.json({ dataset: metadata });
+    } catch (err) {
+      res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/datasets/:id', requireAdminAuth, async (req, res) => {
+    try {
+      await datasetManager.deleteDataset(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Public active POI category catalog (for Console filter dropdowns)
+  app.get('/api/poi-categories', (_req, res) => {
+    res.json({ categories: customOverlayStore.listCategories(false) });
+  });
+
+  // Protected OSM Lookup (raw PBF POIs & streets for Admin/API Key edit/override/hide workflows)
+  app.get('/api/admin/osm-lookup', requireAdminOrApiKey('spatial:read'), async (req, res) => {
+    try {
+      const type = req.query.type === 'street' ? 'street' : 'poi';
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const limit = Math.min(60, Math.max(1, Number(req.query.limit ?? 30) || 30));
+      const activeGraph = datasetManager.getActiveGraph();
+
+      if (type === 'street') {
+        const rawStreets = (await activeGraph.lookupRawOsmStreets?.(q, limit)) ?? [];
+        const savedStreets = customOverlayStore.listStreets({ kind: 'all' });
+        const items = rawStreets.map((st) => {
+          const override = savedStreets.find(
+            (s) =>
+              s.recordKind === 'override' &&
+              ((st.osmWayId && s.targetOsmWayId === st.osmWayId) ||
+                (s.targetOriginalName?.toLowerCase() === st.name.toLowerCase())),
+          );
+          return {
+            ...st,
+            overrideStatus: override ? (override.isDeleted ? 'hidden' : 'overridden') : 'none',
+            overrideRecord: override ?? null,
+          };
+        });
+        res.json({ type: 'street', items });
+        return;
+      }
+
+      const rawPois = (await activeGraph.lookupRawOsmPois?.(q, limit)) ?? [];
+      const savedPois = customOverlayStore.listPois({ kind: 'all' });
+      const items = rawPois.map((p) => {
+        const override = savedPois.find(
+          (cp) =>
+            cp.recordKind === 'override' &&
+            cp.targetOsmType === p.osmType &&
+            cp.targetOsmId === p.osmId,
+        );
+        return {
+          ...p,
+          overrideStatus: override ? (override.isDeleted ? 'hidden' : 'overridden') : 'none',
+          overrideRecord: override ?? null,
+        };
+      });
+      res.json({ type: 'poi', items });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Protected API Key Management (Admin session only)
+  app.get('/api/admin/api-keys', requireAdminAuth, (_req, res) => {
+    res.json({ apiKeys: apiKeyStore.listKeys() });
+  });
+
+  app.post('/api/admin/api-keys', requireAdminAuth, async (req, res) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name : '';
+      const scope = req.body?.scope === 'spatial:read' ? 'spatial:read' : 'spatial:write';
+      const created = await apiKeyStore.createKey(name, scope);
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/api-keys/:id/revoke', requireAdminAuth, async (req, res) => {
+    try {
+      const keyRecord = await apiKeyStore.revokeKey(decodeURIComponent(req.params.id));
+      res.json({ keyRecord });
+    } catch (err) {
+      res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/admin/api-keys/:id', requireAdminAuth, async (req, res) => {
+    try {
+      await apiKeyStore.deleteKey(decodeURIComponent(req.params.id));
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  // API Request Statistics (Open summary + Detailed Admin/API Key endpoint)
+  app.get('/api/stats/summary', (req, res) => {
+    const daysRaw = req.query.days;
+    const days =
+      daysRaw === 'all'
+        ? null
+        : daysRaw === '30'
+          ? 30
+          : daysRaw === '1'
+            ? 1
+            : 7;
+    res.json(requestStatsStore.getSummary(days));
+  });
+
+  app.get('/api/stats/requests', requireAdminOrApiKey('spatial:read'), (req, res) => {
+    const daysRaw = req.query.days;
+    const days =
+      daysRaw === 'all'
+        ? null
+        : daysRaw === '30'
+          ? 30
+          : daysRaw === '1'
+            ? 1
+            : 7;
+    res.json(requestStatsStore.getAdminDetails(days));
+  });
+
+  app.post('/api/stats/reset', requireAdminAuth, async (_req, res) => {
+    try {
+      await requestStatsStore.reset();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Programmatic Spatial Data REST API (/api/v1/*)
+  app.use('/api/v1', buildSpatialV1Router());
+
+  // Protected Custom POI Categories CRUD (Admin Session or API Key)
+  app.get('/api/custom/categories', requireAdminOrApiKey('spatial:read'), (_req, res) => {
+    res.json({ categories: customOverlayStore.listCategories(true) });
+  });
+
+  app.post('/api/custom/categories', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const cat = await customOverlayStore.createCategory({
+        categoryId:
+          typeof req.body?.categoryId === 'number' ? req.body.categoryId : undefined,
+        groupId: typeof req.body?.groupId === 'number' ? req.body.groupId : undefined,
+        groupName: String(req.body?.groupName ?? 'custom'),
+        name: String(req.body?.name ?? ''),
+      });
+      res.status(201).json({ category: cat });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/custom/categories/:categoryId', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const categoryId = Number(req.params.categoryId);
+      const cat = await customOverlayStore.updateCategory(categoryId, {
+        name: String(req.body?.name ?? ''),
+        groupName: typeof req.body?.groupName === 'string' ? req.body.groupName : undefined,
+        groupId: typeof req.body?.groupId === 'number' ? req.body.groupId : undefined,
+      });
+      res.json({ category: cat });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/custom/categories/:categoryId', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const categoryId = Number(req.params.categoryId);
+      await customOverlayStore.deleteCategory(categoryId);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/custom/categories/:categoryId/restore', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const categoryId = Number(req.params.categoryId);
+      const cat = await customOverlayStore.restoreCategory(categoryId);
+      res.json({ category: cat });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Protected Custom POIs & OSM POI Overrides CRUD (Admin Session or API Key)
+  app.get('/api/custom/pois', requireAdminOrApiKey('spatial:read'), (req, res) => {
+    const kindRaw = typeof req.query.kind === 'string' ? req.query.kind : 'all';
+    const kind =
+      kindRaw === 'custom' || kindRaw === 'override' || kindRaw === 'hidden' ? kindRaw : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    res.json({ pois: customOverlayStore.listPois({ kind, search }) });
+  });
+
+  app.post('/api/custom/pois', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const poi = await customOverlayStore.upsertPoi({
+        recordKind: req.body?.recordKind === 'override' ? 'override' : 'custom',
+        targetOsmType: req.body?.targetOsmType === 'way' ? 'way' : req.body?.targetOsmType === 'node' ? 'node' : null,
+        targetOsmId:
+          typeof req.body?.targetOsmId === 'number' ? req.body.targetOsmId : null,
+        name: String(req.body?.name ?? ''),
+        lon: Number(req.body?.lon),
+        lat: Number(req.body?.lat),
+        street: typeof req.body?.street === 'string' ? req.body.street : undefined,
+        housenumber:
+          typeof req.body?.housenumber === 'string' ? req.body.housenumber : undefined,
+        district: typeof req.body?.district === 'string' ? req.body.district : undefined,
+        city: typeof req.body?.city === 'string' ? req.body.city : undefined,
+        country: typeof req.body?.country === 'string' ? req.body.country : undefined,
+        categoryId: Number(req.body?.categoryId),
+        tags: req.body?.tags,
+        isDeleted: Boolean(req.body?.isDeleted),
+      });
+      res.status(201).json({ poi });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/custom/pois/:id', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const poi = await customOverlayStore.upsertPoi({
+        id: decodeURIComponent(req.params.id),
+        recordKind: req.body?.recordKind === 'override' ? 'override' : 'custom',
+        targetOsmType: req.body?.targetOsmType === 'way' ? 'way' : req.body?.targetOsmType === 'node' ? 'node' : null,
+        targetOsmId:
+          typeof req.body?.targetOsmId === 'number' ? req.body.targetOsmId : null,
+        name: String(req.body?.name ?? ''),
+        lon: Number(req.body?.lon),
+        lat: Number(req.body?.lat),
+        street: typeof req.body?.street === 'string' ? req.body.street : undefined,
+        housenumber:
+          typeof req.body?.housenumber === 'string' ? req.body.housenumber : undefined,
+        district: typeof req.body?.district === 'string' ? req.body.district : undefined,
+        city: typeof req.body?.city === 'string' ? req.body.city : undefined,
+        country: typeof req.body?.country === 'string' ? req.body.country : undefined,
+        categoryId: Number(req.body?.categoryId),
+        tags: req.body?.tags,
+        isDeleted: Boolean(req.body?.isDeleted),
+      });
+      res.json({ poi });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/custom/pois/:id', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      await customOverlayStore.deletePoi(decodeURIComponent(req.params.id));
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Protected Custom Streets & OSM Street Name Overrides CRUD (Admin Session or API Key)
+  app.get('/api/custom/streets', requireAdminOrApiKey('spatial:read'), (req, res) => {
+    const kindRaw = typeof req.query.kind === 'string' ? req.query.kind : 'all';
+    const kind =
+      kindRaw === 'custom' || kindRaw === 'override' || kindRaw === 'hidden' ? kindRaw : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    res.json({ streets: customOverlayStore.listStreets({ kind, search }) });
+  });
+
+  app.post('/api/custom/streets', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const street = await customOverlayStore.upsertStreet({
+        recordKind: req.body?.recordKind === 'override' ? 'override' : 'custom',
+        targetOsmWayId:
+          typeof req.body?.targetOsmWayId === 'number' ? req.body.targetOsmWayId : null,
+        targetOriginalName:
+          typeof req.body?.targetOriginalName === 'string' ? req.body.targetOriginalName : null,
+        matchLon: typeof req.body?.matchLon === 'number' ? req.body.matchLon : null,
+        matchLat: typeof req.body?.matchLat === 'number' ? req.body.matchLat : null,
+        matchRadiusM:
+          typeof req.body?.matchRadiusM === 'number' ? req.body.matchRadiusM : null,
+        name: String(req.body?.name ?? ''),
+        lon: Number(req.body?.lon),
+        lat: Number(req.body?.lat),
+        district: typeof req.body?.district === 'string' ? req.body.district : undefined,
+        city: typeof req.body?.city === 'string' ? req.body.city : undefined,
+        highway: typeof req.body?.highway === 'string' ? req.body.highway : undefined,
+        isDeleted: Boolean(req.body?.isDeleted),
+      });
+      res.status(201).json({ street });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/custom/streets/:id', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      const street = await customOverlayStore.upsertStreet({
+        id: decodeURIComponent(req.params.id),
+        recordKind: req.body?.recordKind === 'override' ? 'override' : 'custom',
+        targetOsmWayId:
+          typeof req.body?.targetOsmWayId === 'number' ? req.body.targetOsmWayId : null,
+        targetOriginalName:
+          typeof req.body?.targetOriginalName === 'string' ? req.body.targetOriginalName : null,
+        matchLon: typeof req.body?.matchLon === 'number' ? req.body.matchLon : null,
+        matchLat: typeof req.body?.matchLat === 'number' ? req.body.matchLat : null,
+        matchRadiusM:
+          typeof req.body?.matchRadiusM === 'number' ? req.body.matchRadiusM : null,
+        name: String(req.body?.name ?? ''),
+        lon: Number(req.body?.lon),
+        lat: Number(req.body?.lat),
+        district: typeof req.body?.district === 'string' ? req.body.district : undefined,
+        city: typeof req.body?.city === 'string' ? req.body.city : undefined,
+        highway: typeof req.body?.highway === 'string' ? req.body.highway : undefined,
+        isDeleted: Boolean(req.body?.isDeleted),
+      });
+      res.json({ street });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/custom/streets/:id', requireAdminOrApiKey('spatial:write'), async (req, res) => {
+    try {
+      await customOverlayStore.deleteStreet(decodeURIComponent(req.params.id));
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    const status = datasetManager.getStorageStatus();
+    console.log(
+      `NusantaraRoute (${status.storageMode}) running at http://localhost:${PORT}`,
+    );
+  });
+}
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception in NusantaraRoute server:', err);
+  datasetManager.markCrashInterrupted(err);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection in NusantaraRoute server:', reason);
+  datasetManager.markCrashInterrupted(reason);
+});
+
+process.on('SIGTERM', () => {
+  datasetManager.markCrashInterrupted(new Error('Proses server dihentikan (SIGTERM)'));
+  void Promise.allSettled([requestStatsStore.flush(), apiKeyStore.flushUsageCounters()]).finally(() => {
+    process.exit(0);
+  });
+});
+
+startServer().catch((err) => {
+  console.error('Failed to start NusantaraRoute server:', err);
+  process.exit(1);
+});

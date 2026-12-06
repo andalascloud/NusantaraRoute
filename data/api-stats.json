@@ -1,0 +1,71 @@
+{
+  "lastUpdatedAt": "2026-12-06T16:55:23.545Z",
+  "endpoints": [
+    {
+      "endpointKey": "/api/v1/pois",
+      "method": "GET",
+      "category": "spatial_api",
+      "totalCount": 1,
+      "status2xx": 0,
+      "status3xx": 0,
+      "status4xx": 1,
+      "status5xx": 0,
+      "publicCount": 1,
+      "apiKeyCount": 0,
+      "adminCount": 0,
+      "totalDurationMs": 8.38,
+      "maxDurationMs": 8.38,
+      "lastStatus": 401,
+      "lastRequestAt": "2026-12-06T16:55:19.685Z"
+    },
+    {
+      "endpointKey": "/api/auth/status",
+      "method": "GET",
+      "category": "admin",
+      "totalCount": 2,
+      "status2xx": 2,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0,
+      "publicCount": 2,
+      "apiKeyCount": 0,
+      "adminCount": 0,
+      "totalDurationMs": 5.66,
+      "maxDurationMs": 2.99,
+      "lastStatus": 200,
+      "lastRequestAt": "2026-12-06T16:55:23.545Z"
+    }
+  ],
+  "daily": [
+    {
+      "statDate": "2026-12-06",
+      "category": "spatial_api",
+      "totalCount": 1,
+      "status2xx": 0,
+      "status4xx": 1,
+      "status5xx": 0,
+      "totalDurationMs": 8.38
+    },
+    {
+      "statDate": "2026-12-06",
+      "category": "admin",
+      "totalCount": 2,
+      "status2xx": 2,
+      "status4xx": 0,
+      "status5xx": 0,
+      "totalDurationMs": 5.66
+    }
+  ],
+  "statusCodes": [
+    {
+      "statusCode": 401,
+      "totalCount": 1,
+      "lastSeenAt": "2026-12-06T16:55:19.685Z"
+    },
+    {
+      "statusCode": 200,
+      "totalCount": 2,
+      "lastSeenAt": "2026-12-06T16:55:23.545Z"
+    }
+  ]
+}
