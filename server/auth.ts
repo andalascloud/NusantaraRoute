@@ -1,25 +1,22 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import type express from 'express';
 import { apiKeyStore } from './apiKeyStore.ts';
-import { getPgPool, verifyPostgresAvailable } from './db/pool.ts';
-import { ensurePostgisSchema } from './db/schema.ts';
-import type { ApiKeyScope } from './types.ts';
+import type { ApiKeyScope, AuthStatusResponse, UserPublicRecord, UserRole } from './types.ts';
+import { userStore } from './userStore.ts';
 
-const AUTH_FALLBACK_PATH = path.resolve(process.cwd(), 'data', 'admin-auth.json');
-const AUTH_TMP_FALLBACK_PATH = path.join(os.tmpdir(), 'nusantara-route-data', 'admin-auth.json');
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
 interface TokenPayload {
-  sub: 'admin';
+  sub: string;
+  username: string;
+  role: UserRole;
   exp: number;
   jti: string;
 }
 
 export interface RequestAuthContext {
   kind: 'public' | 'admin' | 'api_key';
+  user?: UserPublicRecord;
   apiKeyId?: string;
   apiKeyName?: string;
   apiKeyScope?: ApiKeyScope;
@@ -52,7 +49,7 @@ function checkRateLimit(clientKey: string): void {
     attemptTracker.set(clientKey, { count: 1, resetAt: now + 5 * 60 * 1000 });
     return;
   }
-  if (entry.count >= 12) {
+  if (entry.count >= 15) {
     throw new Error('Terlalu banyak percobaan autentikasi. Coba lagi dalam 5 menit.');
   }
   entry.count += 1;
@@ -62,89 +59,21 @@ function clearRateLimit(clientKey: string): void {
   attemptTracker.delete(clientKey);
 }
 
-function hashPasswordScrypt(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
-}
-
-function verifyPasswordScrypt(password: string, storedHash: string): boolean {
-  const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const [, salt, expectedHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(expectedHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
 function verifyConstantTimeEqual(a: string, b: string): boolean {
   const da = crypto.createHash('sha256').update(a, 'utf8').digest();
   const db = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(da, db);
 }
 
-async function readStoredPasswordHash(): Promise<string | null> {
-  if (await verifyPostgresAvailable()) {
-    const pool = getPgPool();
-    if (pool) {
-      await ensurePostgisSchema(pool);
-      const res = await pool.query<{ password_hash: string }>(
-        'SELECT password_hash FROM admin_credentials WHERE id = 1 LIMIT 1',
-      );
-      if (res.rows[0]?.password_hash) {
-        return res.rows[0].password_hash;
-      }
-    }
-  }
-
-  for (const authPath of [AUTH_FALLBACK_PATH, AUTH_TMP_FALLBACK_PATH]) {
-    if (fs.existsSync(authPath)) {
-      try {
-        const parsed = JSON.parse(await fs.promises.readFile(authPath, 'utf8')) as {
-          passwordHash?: string;
-        };
-        if (parsed.passwordHash?.startsWith('scrypt$')) {
-          return parsed.passwordHash;
-        }
-      } catch {
-        // try next fallback path
-      }
-    }
-  }
-  return null;
-}
-
-async function saveStoredPasswordHash(hash: string): Promise<void> {
-  if (await verifyPostgresAvailable()) {
-    const pool = getPgPool();
-    if (pool) {
-      await ensurePostgisSchema(pool);
-      await pool.query(
-        `
-        INSERT INTO admin_credentials (id, username, password_hash, updated_at)
-        VALUES (1, 'admin', $1, NOW())
-        ON CONFLICT (id) DO NOTHING
-        `,
-        [hash],
-      );
-      return;
-    }
-  }
-
-  const payload = JSON.stringify({ passwordHash: hash, updatedAt: new Date().toISOString() }, null, 2);
-  try {
-    await fs.promises.mkdir(path.dirname(AUTH_FALLBACK_PATH), { recursive: true });
-    await fs.promises.writeFile(AUTH_FALLBACK_PATH, payload, { mode: 0o600 });
-  } catch {
-    await fs.promises.mkdir(path.dirname(AUTH_TMP_FALLBACK_PATH), { recursive: true });
-    await fs.promises.writeFile(AUTH_TMP_FALLBACK_PATH, payload, { mode: 0o600 });
-  }
-}
-
-export function issueAdminToken(): { token: string; expiresAt: string } {
+export function issueUserToken(user: UserPublicRecord): {
+  token: string;
+  expiresAt: string;
+  user: UserPublicRecord;
+} {
   const payload: TokenPayload = {
-    sub: 'admin',
+    sub: user.id,
+    username: user.username,
+    role: user.role,
     exp: Date.now() + TOKEN_TTL_MS,
     jti: crypto.randomBytes(12).toString('hex'),
   };
@@ -153,11 +82,12 @@ export function issueAdminToken(): { token: string; expiresAt: string } {
   return {
     token: `${payloadB64}.${sig}`,
     expiresAt: new Date(payload.exp).toISOString(),
+    user,
   };
 }
 
-export function verifyAdminToken(token?: string | null): TokenPayload | null {
-  if (!token || typeof token !== 'string') return null;
+export function verifyUserToken(token?: string | null): UserPublicRecord | null {
+  if (!token || typeof token !== 'string' || token.startsWith('nrk_')) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
@@ -174,13 +104,30 @@ export function verifyAdminToken(token?: string | null): TokenPayload | null {
 
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as TokenPayload;
-    if (parsed.sub !== 'admin' || !Number.isFinite(parsed.exp) || parsed.exp <= Date.now()) {
+    if (!parsed.sub || !Number.isFinite(parsed.exp) || parsed.exp <= Date.now()) {
       return null;
     }
     if (!parsed.jti || revokedJtis.has(parsed.jti)) {
       return null;
     }
-    return parsed;
+
+    const user = userStore.getById(parsed.sub);
+    if (!user || !user.isActive) {
+      return null;
+    }
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+function decodeTokenJti(token?: string | null): string | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as TokenPayload;
+    return parsed.jti ?? null;
   } catch {
     return null;
   }
@@ -209,8 +156,9 @@ export function extractApiKey(req: express.Request): string | null {
 
 export function resolveRequestAuthContext(req: express.Request): RequestAuthContext {
   const bearer = extractBearerToken(req);
-  if (bearer && !bearer.startsWith('nrk_') && verifyAdminToken(bearer)) {
-    return { kind: 'admin' };
+  const user = verifyUserToken(bearer);
+  if (user) {
+    return { kind: 'admin', user };
   }
 
   const rawApiKey = extractApiKey(req);
@@ -229,101 +177,163 @@ export function resolveRequestAuthContext(req: express.Request): RequestAuthCont
   return { kind: 'public' };
 }
 
-export function revokeAdminToken(token: string | null): void {
-  const parsed = verifyAdminToken(token);
-  if (parsed?.jti) {
-    revokedJtis.add(parsed.jti);
+export function revokeUserToken(token: string | null): void {
+  if (!verifyUserToken(token)) return;
+  const jti = decodeTokenJti(token);
+  if (jti) {
+    revokedJtis.add(jti);
   }
 }
 
-export async function getAdminAuthStatus(token?: string | null): Promise<{
-  configured: boolean;
-  mode: 'env' | 'setup-claimed' | 'unconfigured';
-  authenticated: boolean;
-}> {
+export async function getAuthStatus(token?: string | null): Promise<AuthStatusResponse> {
+  const user = verifyUserToken(token);
+  const totalUsers = userStore.countUsers();
+  const hasUsers = userStore.hasAnyUser();
   const envPass = readConfiguredEnvSecret('ADMIN_PASSCODE');
-  const authenticated = verifyAdminToken(token) !== null;
+
+  if (hasUsers) {
+    return {
+      configured: true,
+      needsInitialSetup: false,
+      mode: 'users-db',
+      authenticated: Boolean(user),
+      user,
+      totalUsers,
+    };
+  }
+
   if (envPass) {
-    return { configured: true, mode: 'env', authenticated };
+    return {
+      configured: true,
+      needsInitialSetup: false,
+      mode: 'env-bootstrap',
+      authenticated: Boolean(user),
+      user,
+      totalUsers,
+    };
   }
-  const stored = await readStoredPasswordHash();
-  if (stored) {
-    return { configured: true, mode: 'setup-claimed', authenticated };
-  }
-  return { configured: false, mode: 'unconfigured', authenticated };
+
+  return {
+    configured: false,
+    needsInitialSetup: true,
+    mode: 'unconfigured',
+    authenticated: false,
+    user: null,
+    totalUsers: 0,
+  };
 }
 
-export async function setupAdminPassword(
-  password: string,
+export async function setupInitialAdmin(
+  input: { username: string; displayName?: string; password: string },
   clientKey: string,
-): Promise<{ token: string; expiresAt: string }> {
+): Promise<{ token: string; expiresAt: string; user: UserPublicRecord }> {
   checkRateLimit(clientKey);
+  if (userStore.hasAnyUser()) {
+    throw new Error('Akun administrator sudah ada. Silakan masuk dengan username dan kata sandi Anda.');
+  }
   if (readConfiguredEnvSecret('ADMIN_PASSCODE')) {
-    throw new Error('Kata sandi admin sudah ditetapkan melalui konfigurasi environment (ADMIN_PASSCODE).');
-  }
-  const existing = await readStoredPasswordHash();
-  if (existing) {
-    throw new Error('Kata sandi admin sudah pernah diatur. Gunakan formulir login.');
-  }
-  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
-    throw new Error('Kata sandi admin wajib memiliki panjang minimal 8 karakter.');
+    throw new Error(
+      'Login admin awal dikonfigurasi via environment (ADMIN_PASSCODE). Masuk menggunakan username "admin".',
+    );
   }
 
-  const hash = hashPasswordScrypt(password);
-  await saveStoredPasswordHash(hash);
+  const created = await userStore.createUser({
+    username: input.username,
+    displayName: input.displayName,
+    password: input.password,
+    role: 'admin',
+  });
   clearRateLimit(clientKey);
-  return issueAdminToken();
+  return issueUserToken(created);
 }
 
-export async function loginAdminPassword(
-  password: string,
+export async function loginWithCredentials(
+  input: { username: string; password: string },
   clientKey: string,
-): Promise<{ token: string; expiresAt: string }> {
+): Promise<{ token: string; expiresAt: string; user: UserPublicRecord }> {
   checkRateLimit(clientKey);
-  if (typeof password !== 'string' || password.length === 0) {
-    throw new Error('Masukkan kata sandi admin.');
+  const username = typeof input.username === 'string' ? input.username.trim().toLowerCase() : '';
+  const password = typeof input.password === 'string' ? input.password : '';
+
+  if (!username) {
+    throw new Error('Masukkan username akun Anda.');
+  }
+  if (!password) {
+    throw new Error('Masukkan kata sandi akun Anda.');
   }
 
-  const envPass = readConfiguredEnvSecret('ADMIN_PASSCODE');
-  if (envPass) {
-    if (!verifyConstantTimeEqual(password, envPass)) {
-      throw new Error('Kata sandi admin tidak sesuai.');
+  if (!userStore.hasAnyUser()) {
+    const envPass = readConfiguredEnvSecret('ADMIN_PASSCODE');
+    if (envPass && username === 'admin' && verifyConstantTimeEqual(password, envPass)) {
+      const adminUser = await userStore.bootstrapEnvAdmin('admin', password);
+      clearRateLimit(clientKey);
+      return issueUserToken(adminUser);
     }
-    clearRateLimit(clientKey);
-    return issueAdminToken();
+    if (envPass) {
+      throw new Error('Kredensial admin awal tidak sesuai.');
+    }
+    throw new Error('Belum ada akun pengguna terdaftar. Buat akun Administrator pertama terlebih dahulu.');
   }
 
-  const stored = await readStoredPasswordHash();
-  if (!stored) {
-    throw new Error('Akun admin belum dikonfigurasi. Lakukan pengaturan awal terlebih dahulu.');
+  const authenticated = await userStore.authenticate(username, password);
+  if (!authenticated) {
+    throw new Error('Username atau kata sandi tidak sesuai.');
   }
-  if (!verifyPasswordScrypt(password, stored)) {
-    throw new Error('Kata sandi admin tidak sesuai.');
-  }
+
   clearRateLimit(clientKey);
-  return issueAdminToken();
+  return issueUserToken(authenticated);
 }
 
-export function requireAdminAuth(
+export function requireAuth(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction,
 ): void {
   const token = extractBearerToken(req);
-  if (!verifyAdminToken(token)) {
+  const user = verifyUserToken(token);
+  if (!user) {
     res.status(401).json({
-      error: 'Autentikasi admin diperlukan untuk mengelola dataset, API Key, dan kompilasi PBF.',
+      error: 'Sesi login diperlukan. Silakan masuk terlebih dahulu.',
     });
     return;
   }
-  res.locals.authContext = { kind: 'admin' } satisfies RequestAuthContext;
+  res.locals.authContext = { kind: 'admin', user } satisfies RequestAuthContext;
   next();
 }
+
+export function requireRole(...allowedRoles: UserRole[]) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
+    const token = extractBearerToken(req);
+    const user = verifyUserToken(token);
+    if (!user) {
+      res.status(401).json({
+        error: 'Sesi login diperlukan untuk mengakses endpoint ini.',
+      });
+      return;
+    }
+    if (!allowedRoles.includes(user.role)) {
+      res.status(403).json({
+        error: `Akses ditolak. Peran "${user.role}" tidak memiliki izin untuk operasi ini.`,
+      });
+      return;
+    }
+    res.locals.authContext = { kind: 'admin', user } satisfies RequestAuthContext;
+    next();
+  };
+}
+
+export const requireAdminAuth = requireRole('admin');
 
 export function requireAdminOrApiKey(requiredScope: ApiKeyScope = 'spatial:write') {
   return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
     const ctx = resolveRequestAuthContext(req);
-    if (ctx.kind === 'admin') {
+    if (ctx.user) {
+      if (requiredScope === 'spatial:write' && ctx.user.role === 'viewer') {
+        res.status(403).json({
+          error: 'Akun dengan peran Viewer hanya memiliki akses baca (read-only).',
+        });
+        return;
+      }
       res.locals.authContext = ctx;
       next();
       return;

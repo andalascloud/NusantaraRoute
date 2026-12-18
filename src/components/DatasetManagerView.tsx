@@ -2,22 +2,19 @@ import {
   Cpu,
   Database,
   Download,
-  Eye,
-  EyeOff,
   FolderSearch,
-  Lock,
-  LogOut,
   RefreshCw,
+  ShieldAlert,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type {
-  AdminAuthStatus,
   CompileJobStatus,
   LocalPbfFileInfo,
   OsmDatasetMetadata,
   StorageStatus,
+  UserRole,
 } from '../types/api';
 
 interface DatasetManagerViewProps {
@@ -27,9 +24,9 @@ interface DatasetManagerViewProps {
   pbfDirectory: string;
   initialCompileStatus: CompileJobStatus | null;
   storageStatus: StorageStatus | null;
-  authToken: string | null;
-  authStatus: AdminAuthStatus | null;
-  onAuthTokenChange: (token: string | null) => Promise<void>;
+  authToken: string;
+  userRole: UserRole;
+  onAuthExpired: () => Promise<void>;
   onDatasetsUpdated: () => Promise<void>;
 }
 
@@ -48,8 +45,8 @@ export function DatasetManagerView({
   initialCompileStatus,
   storageStatus,
   authToken,
-  authStatus,
-  onAuthTokenChange,
+  userRole,
+  onAuthExpired,
   onDatasetsUpdated,
 }: DatasetManagerViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -57,6 +54,7 @@ export function DatasetManagerView({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [downloadingKind, setDownloadingKind] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [compileStatus, setCompileStatus] = useState<CompileJobStatus | null>(
     initialCompileStatus,
@@ -64,13 +62,7 @@ export function DatasetManagerView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Admin authentication form state
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
-
-  const isAuthenticated = Boolean(authToken);
+  const isAdmin = userRole === 'admin';
   const isPostgres = storageStatus?.storageMode === 'postgres-pgrouting';
 
   useEffect(() => {
@@ -81,21 +73,21 @@ export function DatasetManagerView({
   }, [initialCompileStatus]);
 
   const isCompiling =
-    isAuthenticated &&
+    isAdmin &&
     (compileStatus?.phase === 'pass1_ways' ||
       compileStatus?.phase === 'pass2_nodes' ||
       compileStatus?.phase === 'pass3_csr');
 
-  // Poll compilation progress every 1s while active
+  // Poll compilation progress every 1s while active (Admin only)
   useEffect(() => {
-    if (!isCompiling || !authToken) return;
+    if (!isCompiling) return;
     const timer = setInterval(async () => {
       try {
         const res = await fetch('/api/datasets/compile-status', {
           headers: { Authorization: `Bearer ${authToken}` },
         });
         if (res.status === 401) {
-          await onAuthTokenChange(null);
+          await onAuthExpired();
           return;
         }
         const json = await res.json();
@@ -121,64 +113,35 @@ export function DatasetManagerView({
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [isCompiling, authToken, onAuthTokenChange, onDatasetsUpdated]);
+  }, [isCompiling, authToken, onAuthExpired, onDatasetsUpdated]);
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleDownloadSample = async (kind: 'interisland' | 'jakarta', filename: string) => {
+    setDownloadingKind(kind);
     setErrorMsg(null);
-    setSuccessMsg(null);
-
-    const needsSetup = authStatus && !authStatus.configured;
-    if (needsSetup) {
-      if (password.length < 8) {
-        setErrorMsg('Kata sandi admin wajib minimal 8 karakter.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setErrorMsg('Konfirmasi kata sandi tidak cocok.');
-        return;
-      }
-    }
-
-    setAuthBusy(true);
     try {
-      const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+      const res = await fetch(`/api/datasets/sample/download?kind=${kind}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
       });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.error || 'Autentikasi admin gagal.');
+      if (res.status === 401) {
+        await onAuthExpired();
+        return;
       }
-      setPassword('');
-      setConfirmPassword('');
-      await onAuthTokenChange(json.token);
-      setSuccessMsg(
-        needsSetup
-          ? 'Kata sandi admin berhasil ditetapkan dan sesi dibuka.'
-          : 'Sesi admin berhasil dibuka.',
-      );
+      if (!res.ok) {
+        throw new Error(`Gagal mengunduh sampel PBF (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      if (authToken) {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-      }
-    } finally {
-      await onAuthTokenChange(null);
+      setDownloadingKind(null);
     }
   };
 
@@ -196,7 +159,7 @@ export function DatasetManagerView({
   };
 
   const handleCompileLocal = async (filename: string) => {
-    if (!authToken) return;
+    if (!isAdmin) return;
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -209,8 +172,8 @@ export function DatasetManagerView({
         body: JSON.stringify({ filename }),
       });
       if (res.status === 401) {
-        await onAuthTokenChange(null);
-        throw new Error('Sesi admin kedaluwarsa. Silakan masuk kembali.');
+        await onAuthExpired();
+        throw new Error('Sesi login kedaluwarsa. Silakan masuk kembali.');
       }
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal memulai kompilasi.');
@@ -222,7 +185,7 @@ export function DatasetManagerView({
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authToken) return;
+    if (!isAdmin) return;
     if (!selectedFile) {
       setErrorMsg('Pilih file .osm.pbf terlebih dahulu sebelum mengunggah.');
       return;
@@ -245,8 +208,8 @@ export function DatasetManagerView({
         body: formData,
       });
       if (res.status === 401) {
-        await onAuthTokenChange(null);
-        throw new Error('Sesi admin kedaluwarsa. Silakan masuk kembali.');
+        await onAuthExpired();
+        throw new Error('Sesi login kedaluwarsa. Silakan masuk kembali.');
       }
       const json = await res.json();
       if (!res.ok) {
@@ -266,7 +229,7 @@ export function DatasetManagerView({
   };
 
   const handleActivate = async (id: string) => {
-    if (!authToken) return;
+    if (!isAdmin) return;
     setBusyId(id);
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -276,8 +239,8 @@ export function DatasetManagerView({
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.status === 401) {
-        await onAuthTokenChange(null);
-        throw new Error('Sesi admin kedaluwarsa. Silakan masuk kembali.');
+        await onAuthExpired();
+        throw new Error('Sesi login kedaluwarsa. Silakan masuk kembali.');
       }
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal mengaktifkan dataset.');
@@ -291,7 +254,7 @@ export function DatasetManagerView({
   };
 
   const handleDelete = async (id: string) => {
-    if (!authToken) return;
+    if (!isAdmin) return;
     setBusyId(id);
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -301,8 +264,8 @@ export function DatasetManagerView({
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.status === 401) {
-        await onAuthTokenChange(null);
-        throw new Error('Sesi admin kedaluwarsa. Silakan masuk kembali.');
+        await onAuthExpired();
+        throw new Error('Sesi login kedaluwarsa. Silakan masuk kembali.');
       }
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal menghapus dataset.');
@@ -348,32 +311,28 @@ export function DatasetManagerView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <a
-              href="/api/datasets/sample/download?kind=interisland"
-              download="nusantara-lintas-pulau.osm.pbf"
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+            <button
+              type="button"
+              disabled={downloadingKind === 'interisland'}
+              onClick={() =>
+                void handleDownloadSample('interisland', 'nusantara-lintas-pulau.osm.pbf')
+              }
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Sampel Lintas Pulau</span>
-            </a>
-            <a
-              href="/api/datasets/sample/download?kind=jakarta"
-              download="jakarta-pusat.osm.pbf"
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+              <span>
+                {downloadingKind === 'interisland' ? 'Mengunduh...' : 'Sampel Lintas Pulau'}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={downloadingKind === 'jakarta'}
+              onClick={() => void handleDownloadSample('jakarta', 'jakarta-pusat.osm.pbf')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Sampel Jakarta</span>
-            </a>
-            {isAuthenticated && (
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Keluar Admin</span>
-              </button>
-            )}
+              <span>{downloadingKind === 'jakarta' ? 'Mengunduh...' : 'Sampel Jakarta'}</span>
+            </button>
           </div>
         </div>
 
@@ -388,7 +347,7 @@ export function DatasetManagerView({
           </div>
         )}
 
-        {/* Active Dataset Summary (Public read-only visibility) */}
+        {/* Active Dataset Summary */}
         {activeDataset && (
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
@@ -458,134 +417,59 @@ export function DatasetManagerView({
           </section>
         )}
 
-        {/* Authentication Gate for Dataset Management & PBF Compilation */}
-        {!isAuthenticated ? (
-          <section className="bg-white border border-slate-200 rounded-lg p-6 max-w-xl">
-            <div className="flex items-start gap-3">
-              <Lock className="w-5 h-5 text-blue-600 mt-0.5 shrink-0" />
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  {authStatus && !authStatus.configured
-                    ? 'Pengaturan Kata Sandi Admin Pertama Kali'
-                    : 'Masuk Admin untuk Pengelolaan Dataset'}
-                </h2>
-                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
-                  {authStatus && !authStatus.configured
-                    ? 'Belum ada kata sandi admin yang ditetapkan. Buat kata sandi admin baru (minimal 8 karakter) untuk melindungi proses kompilasi PBF, pemindaian disk, dan pengaktifan dataset. Endpoint API ORS v2 tetap terbuka bagi QGIS ORS Tools.'
-                    : authStatus?.mode === 'env'
-                      ? 'Autentikasi menggunakan variabel environment ADMIN_PASSCODE pada server/Docker. Masukkan nilai ADMIN_PASSCODE untuk mengelola dataset. Endpoint API ORS v2 tetap terbuka bagi QGIS ORS Tools.'
-                      : 'Masukkan kata sandi admin yang dibuat saat pengaturan awal untuk memindai folder PBF lokal, mengompilasi file OSM PBF, atau mengalihkan dataset aktif. Endpoint API ORS v2 tetap terbuka bagi QGIS ORS Tools.'}
-                </p>
-              </div>
-            </div>
+        {!isAdmin && (
+          <div className="px-4 py-3 bg-white border border-slate-200 rounded-lg text-xs text-slate-600 flex items-center gap-2.5">
+            <ShieldAlert className="w-4 h-4 text-slate-500 shrink-0" />
+            <span>
+              Anda masuk sebagai <strong>{userRole === 'editor' ? 'Editor' : 'Viewer'}</strong>.
+              Pengunggahan, kompilasi ulang, pengaktifan, dan penghapusan dataset PBF hanya tersedia untuk peran <strong>Admin</strong>.
+            </span>
+          </div>
+        )}
 
-            <form onSubmit={handleAuthSubmit} className="mt-5 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Kata Sandi Admin
-                </label>
-                <div className="relative">
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                    minLength={authStatus && !authStatus.configured ? 8 : 1}
-                    placeholder={
-                      authStatus && !authStatus.configured
-                        ? 'Minimal 8 karakter'
-                        : 'Masukkan kata sandi admin'
-                    }
-                    className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Lihat kata sandi'}
-                    className="absolute inset-y-0 right-0 px-2.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {authStatus && !authStatus.configured && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Konfirmasi Kata Sandi Admin
-                  </label>
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    required
-                    minLength={8}
-                    placeholder="Ulangi kata sandi admin"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={authBusy}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 rounded-md transition-colors cursor-pointer"
-              >
-                <Lock className="w-4 h-4" />
-                <span>
-                  {authBusy
-                    ? 'Memverifikasi...'
-                    : authStatus && !authStatus.configured
-                      ? 'Simpan Sandi & Masuk Admin'
-                      : 'Masuk Admin'}
+        {isAdmin && compileStatus && compileStatus.phase !== 'idle' && (
+          <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <Cpu className="w-4 h-4 text-blue-600" />
+                <span className="text-sm font-semibold text-slate-900">
+                  Kompilasi {isPostgres ? 'PostGIS + pgRouting' : 'Indeks Disk'}:{' '}
+                  {compileStatus.filename}
                 </span>
-              </button>
-            </form>
+              </div>
+              <span className="font-mono text-xs tabular-nums font-semibold text-blue-700">
+                {compileStatus.progressPercent}%
+              </span>
+            </div>
+            <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  compileStatus.phase === 'failed'
+                    ? 'bg-red-600'
+                    : compileStatus.phase === 'ready'
+                      ? 'bg-emerald-600'
+                      : 'bg-blue-600'
+                }`}
+                style={{ width: `${compileStatus.progressPercent}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span className={compileStatus.phase === 'failed' ? 'text-red-700 font-medium' : ''}>
+                {compileStatus.phase === 'failed'
+                  ? compileStatus.error || compileStatus.message
+                  : compileStatus.message}
+              </span>
+              <span className="font-mono tabular-nums">
+                Ways: {compileStatus.processedWays.toLocaleString('id-ID')} · Nodes:{' '}
+                {compileStatus.processedNodes.toLocaleString('id-ID')} · Feri:{' '}
+                {compileStatus.ferryWays.toLocaleString('id-ID')}
+              </span>
+            </div>
           </section>
-        ) : (
-          <>
-            {/* Live Compilation Progress Panel */}
-            {compileStatus && compileStatus.phase !== 'idle' && (
-              <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex items-center gap-2.5">
-                    <Cpu className="w-4 h-4 text-blue-600" />
-                    <span className="text-sm font-semibold text-slate-900">
-                      Kompilasi {isPostgres ? 'PostGIS + pgRouting' : 'Indeks Disk'}:{' '}
-                      {compileStatus.filename}
-                    </span>
-                  </div>
-                  <span className="font-mono text-xs tabular-nums font-semibold text-blue-700">
-                    {compileStatus.progressPercent}%
-                  </span>
-                </div>
-                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 ${
-                      compileStatus.phase === 'failed'
-                        ? 'bg-red-600'
-                        : compileStatus.phase === 'ready'
-                          ? 'bg-emerald-600'
-                          : 'bg-blue-600'
-                    }`}
-                    style={{ width: `${compileStatus.progressPercent}%` }}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                  <span className={compileStatus.phase === 'failed' ? 'text-red-700 font-medium' : ''}>
-                    {compileStatus.phase === 'failed'
-                      ? compileStatus.error || compileStatus.message
-                      : compileStatus.message}
-                  </span>
-                  <span className="font-mono tabular-nums">
-                    Ways: {compileStatus.processedWays.toLocaleString('id-ID')} · Nodes:{' '}
-                    {compileStatus.processedNodes.toLocaleString('id-ID')} · Feri:{' '}
-                    {compileStatus.ferryWays.toLocaleString('id-ID')}
-                  </span>
-                </div>
-              </section>
-            )}
+        )}
 
+        {isAdmin && (
+          <>
             {/* Manual Local Folder Scanner */}
             <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -595,9 +479,8 @@ export function DatasetManagerView({
                     <span>Pemuatan Manual Folder Lokal Server</span>
                   </h2>
                   <p className="text-xs text-slate-600 mt-1">
-                    Letakkan file PBF berukuran besar (seperti{' '}
-                    <code className="text-slate-900">indonesia-261204.osm.pbf</code> 1,6 GB) ke
-                    folder <code className="text-blue-700 font-medium">data/pbf/</code> (path server:{' '}
+                    Letakkan file PBF berukuran besar ke folder{' '}
+                    <code className="text-blue-700 font-medium">data/pbf/</code> (path server:{' '}
                     <code className="text-slate-700">{pbfDirectory || 'data/pbf'}</code>), lalu
                     pindai dan kompilasi menuju{' '}
                     {isPostgres ? 'tabel PostgreSQL + PostGIS/pgRouting' : 'indeks disk CSR'}.
@@ -712,93 +595,93 @@ export function DatasetManagerView({
                 </div>
               </form>
             </section>
-
-            {/* Compiled Inventory Table */}
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-200">
-                <h2 className="text-base font-semibold text-slate-900">
-                  {isPostgres
-                    ? 'Dataset Graf Tersimpan di PostgreSQL + PostGIS'
-                    : 'Indeks Graf Tersedia di Disk'}
-                </h2>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
-                      <th className="py-3 px-6">Nama Dataset</th>
-                      <th className="py-3 px-4">File Sumber</th>
-                      <th className="py-3 px-4 text-right">
-                        {isPostgres ? 'Ukuran Tabel DB' : 'Indeks Disk'}
-                      </th>
-                      <th className="py-3 px-4 text-right">Node Jalan</th>
-                      <th className="py-3 px-4 text-right">Edge</th>
-                      <th className="py-3 px-4 text-right">Feri</th>
-                      <th className="py-3 px-6 text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 text-sm">
-                    {datasets.map((ds) => (
-                      <tr key={ds.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="py-3.5 px-6">
-                          <div className="font-medium text-slate-900">{ds.name}</div>
-                          <div className="text-xs text-slate-500 mt-0.5">
-                            {ds.isBuiltIn ? 'Sampel Bawaan' : 'Kompilasi Lokal / Kustom'}
-                            <span aria-hidden="true"> · </span>
-                            <span className={ds.isActive ? 'text-emerald-700 font-medium' : ''}>
-                              {ds.isActive ? 'Aktif digunakan' : 'Siap digunakan'}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-xs text-slate-700">
-                          {ds.filename}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
-                          {ds.indexSizeBytes !== undefined ? formatBytes(ds.indexSizeBytes) : '—'}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
-                          {ds.stats.routableNodes.toLocaleString('id-ID')}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
-                          {ds.stats.routableEdges.toLocaleString('id-ID')}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-cyan-700">
-                          {(ds.stats.ferryEdges ?? 0).toLocaleString('id-ID')}
-                        </td>
-                        <td className="py-3.5 px-6 text-right">
-                          <div className="inline-flex items-center justify-end gap-2">
-                            {!ds.isActive && (
-                              <button
-                                type="button"
-                                disabled={busyId === ds.id}
-                                onClick={() => handleActivate(ds.id)}
-                                className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                              >
-                                Aktifkan
-                              </button>
-                            )}
-                            {!ds.isBuiltIn && (
-                              <button
-                                type="button"
-                                disabled={busyId === ds.id}
-                                onClick={() => handleDelete(ds.id)}
-                                title="Hapus dataset"
-                                className="p-1.5 text-slate-500 hover:text-red-700 rounded hover:bg-red-50 transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
           </>
         )}
+
+        {/* Compiled Inventory Table (visible to all authenticated roles; actions Admin-only) */}
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200">
+            <h2 className="text-base font-semibold text-slate-900">
+              {isPostgres
+                ? 'Dataset Graf Tersimpan di PostgreSQL + PostGIS'
+                : 'Indeks Graf Tersedia di Disk'}
+            </h2>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
+                  <th className="py-3 px-6">Nama Dataset</th>
+                  <th className="py-3 px-4">File Sumber</th>
+                  <th className="py-3 px-4 text-right">
+                    {isPostgres ? 'Ukuran Tabel DB' : 'Indeks Disk'}
+                  </th>
+                  <th className="py-3 px-4 text-right">Node Jalan</th>
+                  <th className="py-3 px-4 text-right">Edge</th>
+                  <th className="py-3 px-4 text-right">Feri</th>
+                  {isAdmin && <th className="py-3 px-6 text-right">Aksi</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 text-sm">
+                {datasets.map((ds) => (
+                  <tr key={ds.id} className="hover:bg-slate-50 transition-colors">
+                    <td className="py-3.5 px-6">
+                      <div className="font-medium text-slate-900">{ds.name}</div>
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        {ds.isBuiltIn ? 'Sampel Bawaan' : 'Kompilasi Lokal / Kustom'}
+                        <span aria-hidden="true"> · </span>
+                        <span className={ds.isActive ? 'text-emerald-700 font-medium' : ''}>
+                          {ds.isActive ? 'Aktif digunakan' : 'Siap digunakan'}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-3.5 px-4 font-mono text-xs text-slate-700">{ds.filename}</td>
+                    <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
+                      {ds.indexSizeBytes !== undefined ? formatBytes(ds.indexSizeBytes) : '—'}
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
+                      {ds.stats.routableNodes.toLocaleString('id-ID')}
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
+                      {ds.stats.routableEdges.toLocaleString('id-ID')}
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-cyan-700">
+                      {(ds.stats.ferryEdges ?? 0).toLocaleString('id-ID')}
+                    </td>
+                    {isAdmin && (
+                      <td className="py-3.5 px-6 text-right">
+                        <div className="inline-flex items-center justify-end gap-2">
+                          {!ds.isActive && (
+                            <button
+                              type="button"
+                              disabled={busyId === ds.id}
+                              onClick={() => handleActivate(ds.id)}
+                              className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                            >
+                              Aktifkan
+                            </button>
+                          )}
+                          {!ds.isBuiltIn && (
+                            <button
+                              type="button"
+                              disabled={busyId === ds.id}
+                              onClick={() => handleDelete(ds.id)}
+                              title="Hapus dataset"
+                              className="p-1.5 text-slate-500 hover:text-red-700 rounded hover:bg-red-50 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
       </div>
     </div>
   );

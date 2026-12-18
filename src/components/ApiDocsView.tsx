@@ -363,6 +363,91 @@ const ENDPOINT_DOCS: EndpointDoc[] = [
       },
     },
   },
+  {
+    id: 'vector-tiles',
+    title: '11. Vector Tile Server Mandiri (MVT & MapLibre Style)',
+    method: 'GET',
+    path: '/tiles/{z}/{x}/{y}.pbf',
+    altPath: 'GET /tiles/style.json?theme=light|dark',
+    summary:
+      'Merender peta vektor Mapbox Vector Tile (.pbf) langsung dari tabel PostGIS (ST_TileEnvelope + ST_AsMVT) atau fallback indeks CSR lokal tanpa layanan tile eksternal, lengkap dengan caching Redis dan header X-Cache.',
+    params: [
+      { name: 'z / x / y (path)', type: 'number', required: 'Ya', desc: 'Koordinat slippy map tile Web Mercator (zoom 0..19)' },
+      { name: 'theme (style.json)', type: 'string', required: 'Opsional', desc: '"light" (default) atau "dark" untuk style MapLibre GL mandiri' },
+      { name: 'Layer MVT', type: 'layers', required: '-', desc: 'roads (jalan/tol/feri), pois (POI OSM+kustom), streets (jalan kustom)' },
+    ],
+    responseExample: {
+      version: 8,
+      name: 'NusantaraRoute Self-Hosted Vector Map (light)',
+      sources: {
+        nusantara: {
+          type: 'vector',
+          tiles: ['http://localhost:3000/tiles/{z}/{x}/{y}.pbf'],
+          minzoom: 0,
+          maxzoom: 16,
+        },
+      },
+    },
+  },
+  {
+    id: 'spatial-search',
+    title: '12. Pencarian Spasial Terpadu (POI & Nama Jalan)',
+    method: 'GET',
+    path: '/api/spatial/search?q=Sudirman&type=all',
+    altPath: 'Authorization: Bearer <token>',
+    summary:
+      'Endpoint pencarian spasial untuk peta vektor MapLibre GL yang menggabungkan POI OSM, POI kustom, alamat, dan ruas jalan dalam satu respons cepat ber-cache Redis.',
+    params: [
+      { name: 'q (query)', type: 'string', required: 'Ya', desc: 'Kata kunci nama POI, jalan, stasiun, atau wilayah' },
+      { name: 'type (query)', type: 'string', required: 'Opsional', desc: 'all (default), poi, street, atau osm' },
+      { name: 'limit (query)', type: 'number', required: 'Opsional', desc: 'Maksimum hasil (1..40, default 20)' },
+    ],
+    responseExample: {
+      query: 'Sudirman',
+      type: 'all',
+      total: 2,
+      items: [
+        {
+          id: 'osm:way:12031',
+          kind: 'street',
+          name: 'Jalan Jenderal Sudirman',
+          lon: 106.8229,
+          lat: -6.2088,
+          category: 'Jalan (primary)',
+          source: 'osm',
+        },
+      ],
+    },
+  },
+  {
+    id: 'rbac-users',
+    title: '13. Manajemen Pengguna Berbasis Peran (RBAC)',
+    method: 'POST',
+    path: '/api/admin/users',
+    altPath: 'GET · PATCH /api/admin/users/{id} · DELETE /api/admin/users/{id}',
+    summary:
+      'Mengelola akun dashboard dengan peran Admin, Editor, dan Viewer. Semua endpoint dashboard wajib login menggunakan Bearer token dari /api/auth/login.',
+    params: [
+      { name: 'username', type: 'string', required: 'Ya', desc: '3–40 karakter huruf kecil, angka, titik, atau garis bawah' },
+      { name: 'role', type: 'string', required: 'Ya', desc: '"admin", "editor", atau "viewer"' },
+      { name: 'password', type: 'string', required: 'Ya', desc: 'Minimal 8 karakter (disimpan dengan scrypt hash + salt)' },
+    ],
+    requestExample: {
+      username: 'editor_jakarta',
+      displayName: 'Editor Pemetaan DKI',
+      role: 'editor',
+      password: 'PasswordKuat123!',
+    },
+    responseExample: {
+      user: {
+        id: 'usr_a1b2c3d4',
+        username: 'editor_jakarta',
+        displayName: 'Editor Pemetaan DKI',
+        role: 'editor',
+        isActive: true,
+      },
+    },
+  },
 ];
 
 export function ApiDocsView({ onTryService }: ApiDocsViewProps) {

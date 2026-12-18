@@ -234,6 +234,52 @@ export function ApiStatsPanel({ mode, authToken, onAuthExpired }: ApiStatsPanelP
             </div>
           </div>
 
+          {/* Redis / Memory LRU Cache Performance Strip */}
+          {stats.cache && (
+            <div className="bg-white border border-slate-200 rounded-lg px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-900">
+                  Cache Layer:{' '}
+                  <span className="text-blue-700">
+                    {stats.cache.backend === 'redis' && stats.cache.connected
+                      ? 'Redis Terhubung'
+                      : 'Memori LRU (Fallback Lokal)'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                  Dataset rev #{stats.cache.datasetRevision} · Overlay v
+                  {stats.cache.overlayVersion} · Street v{stats.cache.streetVersion}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums text-slate-600">
+                <span>
+                  Hit Rate:{' '}
+                  <strong className="text-emerald-700">{stats.cache.hitRatePercent}%</strong> (
+                  {stats.cache.hits} hit / {stats.cache.misses} miss)
+                </span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span>
+                  Tile MVT:{' '}
+                  <strong className="text-slate-900">{stats.cache.tileHits}</strong>/
+                  {stats.cache.tileHits + stats.cache.tileMisses}
+                </span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span>
+                  Geocode/POI:{' '}
+                  <strong className="text-slate-900">{stats.cache.geocodeHits}</strong>/
+                  {stats.cache.geocodeHits + stats.cache.geocodeMisses}
+                </span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span>
+                  Routing:{' '}
+                  <strong className="text-slate-900">{stats.cache.routeHits}</strong>/
+                  {stats.cache.routeHits + stats.cache.routeMisses}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Auth breakdown strip in Admin mode */}
           {adminDetail && (
             <div className="bg-white border border-slate-200 rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs">
@@ -254,7 +300,7 @@ export function ApiStatsPanel({ mode, authToken, onAuthExpired }: ApiStatsPanelP
                 </span>
                 <span aria-hidden="true" className="text-slate-300">·</span>
                 <span>
-                  Sesi Admin:{' '}
+                  Sesi Pengguna:{' '}
                   <strong className="text-emerald-700">
                     {adminDetail.authBreakdown.admin.toLocaleString('id-ID')}
                   </strong>

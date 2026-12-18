@@ -4,10 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Pool } from 'pg';
 import { apiKeyStore } from './apiKeyStore.ts';
+import { cacheStore } from './cacheStore.ts';
 import { customOverlayStore } from './customOverlayStore.ts';
 import { getPgPool, isPostgresConfigured, verifyPostgresAvailable } from './db/pool.ts';
 import { ensurePostgisSchema } from './db/schema.ts';
+import { systemLogStore } from './logStore.ts';
 import { requestStatsStore } from './requestStatsStore.ts';
+import { userStore } from './userStore.ts';
 import { compileOsmPbfToDiskIndex } from './pbf/diskCompiler.ts';
 import { DiskRoutingGraph } from './pbf/diskGraph.ts';
 import { ensureBuiltInInterIslandPbf } from './pbf/interIslandSampleBuilder.ts';
@@ -134,6 +137,10 @@ class DatasetManager {
     }
   }
 
+  getPgPool(): Pool | null {
+    return this.pgPool;
+  }
+
   getStorageStatus(): {
     storageMode: StorageBackendMode;
     postgresConfigured: boolean;
@@ -219,8 +226,11 @@ class DatasetManager {
     }
 
     await customOverlayStore.init(this.pgPool);
+    await userStore.init(this.pgPool);
     await apiKeyStore.init(this.pgPool);
     await requestStatsStore.init(this.pgPool);
+    await systemLogStore.init(this.pgPool);
+    await cacheStore.init();
     await this.restoreCompileStatus();
 
     const baseJakarta = path.join(BASE_PBF_DIR, BUILTIN_JAKARTA_FILE);
@@ -242,6 +252,19 @@ class DatasetManager {
     }
 
     this.initialized = true;
+    const activeMeta = this.getActiveGraph().metadata;
+    systemLogStore.info(
+      'system',
+      `Mesin NusantaraRoute aktif (${this.storageMode}) · Dataset: ${activeMeta.name}`,
+      {
+        meta: {
+          storageMode: this.storageMode,
+          activeDatasetId: activeMeta.id,
+          routableNodes: activeMeta.stats.routableNodes,
+          routableEdges: activeMeta.stats.routableEdges,
+        },
+      },
+    );
   }
 
   private async initFromPostgres(
@@ -309,7 +332,15 @@ class DatasetManager {
       this.graphs.set(BUILTIN_JAKARTA_ID, new PostgresRoutingGraph(pool, meta));
     }
 
-    if (!this.graphs.has(BUILTIN_INTERISLAND_ID)) {
+    const existingInter = this.graphs.get(BUILTIN_INTERISLAND_ID);
+    const interPbfSize = fs.existsSync(interIslandPbfPath)
+      ? (await fs.promises.stat(interIslandPbfPath)).size
+      : 0;
+    if (
+      !existingInter ||
+      (existingInter.metadata.stats?.waysCount ?? 0) < 45 ||
+      (interPbfSize > 0 && existingInter.metadata.fileSizeBytes !== interPbfSize)
+    ) {
       const meta = await compileOsmPbfToPostgres({
         pool,
         pbfPath: interIslandPbfPath,
@@ -372,7 +403,16 @@ class DatasetManager {
       this.graphs.set(BUILTIN_JAKARTA_ID, new DiskRoutingGraph(idxDir, meta));
     }
 
-    if (!this.graphs.has(BUILTIN_INTERISLAND_ID)) {
+    const existingDiskInter = this.graphs.get(BUILTIN_INTERISLAND_ID);
+    const interDiskPbfSize = fs.existsSync(interIslandPbfPath)
+      ? (await fs.promises.stat(interIslandPbfPath)).size
+      : 0;
+    if (
+      !existingDiskInter ||
+      (existingDiskInter.metadata.stats?.waysCount ?? 0) < 45 ||
+      (interDiskPbfSize > 0 && existingDiskInter.metadata.fileSizeBytes !== interDiskPbfSize)
+    ) {
+      existingDiskInter?.close();
       const idxDir = path.join(this.writableIndexDir, BUILTIN_INTERISLAND_ID);
       const meta = await compileOsmPbfToDiskIndex({
         pbfPath: interIslandPbfPath,
@@ -538,6 +578,9 @@ class DatasetManager {
       datasetId,
     };
     this.persistCompileStatus(true);
+    systemLogStore.info('datasets', `Memulai kompilasi PBF lokal: ${safeFilename}`, {
+      meta: { jobId, datasetId, filename: safeFilename, storageMode: this.storageMode },
+    });
 
     void (async () => {
       try {
@@ -611,9 +654,20 @@ class DatasetManager {
           finishedAt: new Date().toISOString(),
         };
         this.persistCompileStatus(true);
+        systemLogStore.info('datasets', `Kompilasi PBF selesai: ${safeFilename}`, {
+          meta: {
+            datasetId,
+            routableNodes: meta.stats.routableNodes,
+            routableEdges: meta.stats.routableEdges,
+            poiCount: meta.stats.poiCount,
+          },
+        });
       } catch (err) {
         console.error(`[DatasetManager] Gagal mengompilasi ${safeFilename}:`, err);
         const errMsg = (err as Error).message || 'Gagal mengompilasi file PBF.';
+        systemLogStore.error('datasets', `Kompilasi PBF gagal (${safeFilename}): ${errMsg}`, {
+          meta: { jobId, datasetId, filename: safeFilename },
+        });
         this.compileStatus = {
           ...this.compileStatus,
           phase: 'failed',
@@ -645,6 +699,7 @@ class DatasetManager {
     if (this.pgPool) {
       await this.pgPool.query('UPDATE datasets SET is_active = (id = $1)', [id]);
     }
+    cacheStore.bumpDatasetRevision();
     return {
       ...target.metadata,
       samplePoints: await target.getSamplePoints(),
@@ -758,6 +813,7 @@ class DatasetManager {
       }
     }
 
+    cacheStore.bumpDatasetRevision();
     if (this.activeId === id) {
       await this.activateDataset(BUILTIN_INTERISLAND_ID);
     }

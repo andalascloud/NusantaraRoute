@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Pool } from 'pg';
+import { cacheStore } from './cacheStore.ts';
 import { POI_CATEGORY_MAP, haversineMeters } from './pbf/diskCompiler.ts';
 import type {
   CustomPoiCategory,
@@ -181,6 +182,9 @@ class CustomOverlayStore {
         });
       }
     }
+    if (this.initialized) {
+      cacheStore.bumpOverlayVersion();
+    }
   }
 
   private rebuildPoiIndexes(): void {
@@ -195,6 +199,9 @@ class CustomOverlayStore {
       ) {
         this.poiOverrideByOsmKey.set(`${rec.targetOsmType}:${rec.targetOsmId}`, rec);
       }
+    }
+    if (this.initialized) {
+      cacheStore.bumpOverlayVersion();
     }
   }
 
@@ -217,6 +224,10 @@ class CustomOverlayStore {
           }
         }
       }
+    }
+    if (this.initialized) {
+      cacheStore.bumpStreetVersion();
+      cacheStore.bumpOverlayVersion();
     }
   }
 

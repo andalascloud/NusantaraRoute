@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -6,25 +7,38 @@ import { createServer as createViteServer } from 'vite';
 import { apiKeyStore } from './server/apiKeyStore.ts';
 import {
   extractBearerToken,
-  getAdminAuthStatus,
-  loginAdminPassword,
+  getAuthStatus,
+  loginWithCredentials,
   requireAdminAuth,
   requireAdminOrApiKey,
+  requireAuth,
+  requireRole,
   resolveRequestAuthContext,
-  revokeAdminToken,
-  setupAdminPassword,
-  verifyAdminToken,
+  revokeUserToken,
+  setupInitialAdmin,
   type RequestAuthContext,
 } from './server/auth.ts';
+import { cacheStore } from './server/cacheStore.ts';
 import { customOverlayStore } from './server/customOverlayStore.ts';
 import { BASE_PBF_DIR, datasetManager } from './server/datasetManager.ts';
 import { queryPois, reverseGeocode, searchGeocode } from './server/engine/geocodePois.ts';
 import { computeDirections, computeMatrix } from './server/engine/graphRouter.ts';
 import { computeIsochrones } from './server/engine/isochrones.ts';
 import { solveOptimization } from './server/engine/vrpSolver.ts';
+import { systemLogStore } from './server/logStore.ts';
+import { metricsCollector } from './server/metricsCollector.ts';
 import { normalizeApiRoute, requestStatsStore } from './server/requestStatsStore.ts';
 import { buildSpatialV1Router } from './server/spatialApiRouter.ts';
-import type { BoundingBox, OrsProfile } from './server/types.ts';
+import type {
+  ApiStatCategory,
+  BoundingBox,
+  LogLevel,
+  LogService,
+  OrsProfile,
+  UserRole,
+} from './server/types.ts';
+import { userStore } from './server/userStore.ts';
+import { buildMapStyleJson, generateVectorTile } from './server/vectorTileService.ts';
 
 const PORT = 3000;
 
@@ -54,6 +68,35 @@ function getEngineVersion(): string {
   return datasetManager.getStorageStatus().storageMode === 'postgres-pgrouting'
     ? '8.1.0-nusantararoute-pgrouting'
     : '8.1.0-nusantararoute-csr';
+}
+
+function hashCacheKey(tag: string, payload: unknown): string {
+  const digest = crypto
+    .createHash('sha1')
+    .update(JSON.stringify(payload))
+    .digest('hex');
+  return `${tag}:${digest}`;
+}
+
+function resolveLogService(category: ApiStatCategory): LogService {
+  if (
+    category === 'routing' ||
+    category === 'matrix' ||
+    category === 'isochrones' ||
+    category === 'snap' ||
+    category === 'export' ||
+    category === 'optimization'
+  ) {
+    return 'routing';
+  }
+  if (category === 'geocode' || category === 'pois' || category === 'spatial_api') {
+    return 'spatial';
+  }
+  if (category === 'tiles') return 'tiles';
+  if (category === 'datasets') return 'datasets';
+  if (category === 'admin') return 'auth';
+  if (category === 'stats') return 'monitoring';
+  return 'system';
 }
 
 function sendOrsError(res: express.Response, status: number, code: number, message: string) {
@@ -132,7 +175,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   router.get('/v2/status', sendStatus);
   router.get('/status', sendStatus);
 
-  // 1. Directions
+  // 1. Directions (with Redis Cache)
   const handleDirectionsGet = async (req: express.Request, res: express.Response) => {
     try {
       const profile = assertProfile(req.params.profile);
@@ -145,15 +188,32 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         }
         return [parts[0], parts[1]];
       };
-      const result = await computeDirections(
-        datasetManager.getActiveGraph(),
+      const language = typeof req.query.language === 'string' ? req.query.language : 'id';
+      const coordinates = [parsePair(startStr), parsePair(endStr)];
+      const graph = datasetManager.getActiveGraph();
+
+      const cacheKey = hashCacheKey('dir-get', {
+        ds: graph.metadata.id,
         profile,
-        {
-          coordinates: [parsePair(startStr), parsePair(endStr)],
-          language: typeof req.query.language === 'string' ? req.query.language : 'id',
-        },
+        coordinates,
+        language,
+      });
+      const cached = await cacheStore.getJson<Record<string, unknown>>('route', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        res.json(cached);
+        return;
+      }
+
+      const result = await computeDirections(
+        graph,
+        profile,
+        { coordinates, language },
         'geojson',
       );
+      await cacheStore.setJson('route', cacheKey, result, 300);
+      res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
       res.json(result);
     } catch (err) {
@@ -176,12 +236,29 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
     return async (req: express.Request, res: express.Response) => {
       try {
         const profile = assertProfile(req.params.profile);
-        const result = await computeDirections(
-          datasetManager.getActiveGraph(),
+        const graph = datasetManager.getActiveGraph();
+        const targetFormat = format === 'gpx' ? 'geojson' : format;
+        const cacheKey = hashCacheKey('dir-post', {
+          ds: graph.metadata.id,
           profile,
-          req.body ?? {},
-          format === 'gpx' ? 'geojson' : format,
-        );
+          format: targetFormat,
+          body: req.body ?? {},
+        });
+
+        let result = await cacheStore.getJson<unknown>('route', cacheKey);
+        if (result) {
+          res.setHeader('X-Cache', 'HIT');
+        } else {
+          result = await computeDirections(
+            graph,
+            profile,
+            req.body ?? {},
+            targetFormat,
+          );
+          await cacheStore.setJson('route', cacheKey, result, 300);
+          res.setHeader('X-Cache', 'MISS');
+        }
+
         if (format === 'gpx') {
           const fc = result as {
             features?: Array<{
@@ -365,11 +442,26 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   router.post('/v2/export/:profile/json', handleExport('json'));
   router.post('/v2/export/:profile/topojson', handleExport('topojson'));
 
-  // 2. Matrix
+  // 2. Matrix (with Redis Cache)
   const handleMatrix = async (req: express.Request, res: express.Response) => {
     try {
       const profile = assertProfile(req.params.profile);
-      const result = await computeMatrix(datasetManager.getActiveGraph(), profile, req.body ?? {});
+      const graph = datasetManager.getActiveGraph();
+      const cacheKey = hashCacheKey('matrix', {
+        ds: graph.metadata.id,
+        profile,
+        body: req.body ?? {},
+      });
+      const cached = await cacheStore.getJson<Record<string, unknown>>('route', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+
+      const result = await computeMatrix(graph, profile, req.body ?? {});
+      await cacheStore.setJson('route', cacheKey, result, 300);
+      res.setHeader('X-Cache', 'MISS');
       res.json(result);
     } catch (err) {
       sendOrsError(res, 400, 6003, (err as Error).message);
@@ -378,11 +470,27 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   router.post('/v2/matrix/:profile', handleMatrix);
   router.post('/v2/matrix/:profile/json', handleMatrix);
 
-  // 3. Isochrones
+  // 3. Isochrones (with Redis Cache)
   const handleIsochrones = async (req: express.Request, res: express.Response) => {
     try {
       const profile = assertProfile(req.params.profile);
-      const result = await computeIsochrones(datasetManager.getActiveGraph(), profile, req.body ?? {});
+      const graph = datasetManager.getActiveGraph();
+      const cacheKey = hashCacheKey('iso', {
+        ds: graph.metadata.id,
+        profile,
+        body: req.body ?? {},
+      });
+      const cached = await cacheStore.getJson<Record<string, unknown>>('route', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        res.json(cached);
+        return;
+      }
+
+      const result = await computeIsochrones(graph, profile, req.body ?? {});
+      await cacheStore.setJson('route', cacheKey, result, 300);
+      res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
       res.json(result);
     } catch (err) {
@@ -503,7 +611,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   router.post('/v2/optimization', handleOptimization);
   router.post('/vroom/v0', handleOptimization);
 
-  // 5. Geocode (ORS / Pelias v1 Search, Autocomplete, Structured, Reverse)
+  // 5. Geocode (ORS / Pelias v1 Search, Autocomplete, Structured, Reverse - with Redis Cache)
   const handleGeocodeSearch = async (req: express.Request, res: express.Response) => {
     try {
       const text = String(req.query.text ?? req.body?.text ?? '').trim();
@@ -541,12 +649,33 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
             .map((s) => s.trim())
             .filter(Boolean)
         : undefined;
+
+      const safeSize = Number.isFinite(size) ? size : 10;
+      const cacheKey = hashCacheKey('geo-search', {
+        ds: graph.metadata.id,
+        text: text.toLowerCase(),
+        size: safeSize,
+        focusLon: focusLon !== undefined ? Number(focusLon.toFixed(3)) : null,
+        focusLat: focusLat !== undefined ? Number(focusLat.toFixed(3)) : null,
+        layers: layersRaw ?? null,
+      });
+
+      const cached = await cacheStore.getJson<Record<string, unknown>>('geocode', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        res.json(cached);
+        return;
+      }
+
       const result = await searchGeocode(graph, text, {
-        size: Number.isFinite(size) ? size : 10,
+        size: safeSize,
         focusLon,
         focusLat,
         layers: layersRaw,
       });
+      await cacheStore.setJson('geocode', cacheKey, result, 300);
+      res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
       res.json(result);
     } catch (err) {
@@ -597,10 +726,31 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
       }
       const size = Number(req.query.size ?? req.body?.size ?? 5);
       const radiusKm = Number(req.query['boundary.circle.radius'] ?? req.body?.['boundary.circle.radius'] ?? 3);
-      const result = await reverseGeocode(datasetManager.getActiveGraph(), lon, lat, {
-        size: Number.isFinite(size) ? size : 5,
-        radiusKm: Number.isFinite(radiusKm) ? radiusKm : 3,
+      const graph = datasetManager.getActiveGraph();
+      const safeSize = Number.isFinite(size) ? size : 5;
+      const safeRadiusKm = Number.isFinite(radiusKm) ? radiusKm : 3;
+
+      const cacheKey = hashCacheKey('geo-rev', {
+        ds: graph.metadata.id,
+        lon: Number(lon.toFixed(5)),
+        lat: Number(lat.toFixed(5)),
+        size: safeSize,
+        radiusKm: safeRadiusKm,
       });
+      const cached = await cacheStore.getJson<Record<string, unknown>>('geocode', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        res.json(cached);
+        return;
+      }
+
+      const result = await reverseGeocode(graph, lon, lat, {
+        size: safeSize,
+        radiusKm: safeRadiusKm,
+      });
+      await cacheStore.setJson('geocode', cacheKey, result, 300);
+      res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
       res.json(result);
     } catch (err) {
@@ -614,10 +764,23 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   router.get('/pelias/v1/reverse', handleGeocodeReverse);
   router.post('/pelias/v1/reverse', handleGeocodeReverse);
 
-  // 6. POIs (ORS + OpenPOIService v0)
+  // 6. POIs (ORS + OpenPOIService v0 - with Redis Cache)
   const handlePois = async (req: express.Request, res: express.Response) => {
     try {
-      const result = await queryPois(datasetManager.getActiveGraph(), req.body ?? { request: 'pois' });
+      const graph = datasetManager.getActiveGraph();
+      const body = req.body ?? { request: 'pois' };
+      const cacheKey = hashCacheKey('pois', { ds: graph.metadata.id, body });
+      const cached = await cacheStore.getJson<Record<string, unknown>>('geocode', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+        res.json(cached);
+        return;
+      }
+
+      const result = await queryPois(graph, body);
+      await cacheStore.setJson('geocode', cacheKey, result, 300);
+      res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
       res.json(result);
     } catch (err) {
@@ -641,6 +804,7 @@ async function startServer() {
   await datasetManager.init();
 
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '5mb' }));
 
   // Normalize duplicate slashes and accidental /v2/v2 prefix from custom QGIS Base URLs
@@ -660,13 +824,15 @@ async function startServer() {
     next();
   });
 
-  // Persistent API request telemetry middleware (all API & ORS routes)
+  // Persistent API request telemetry + centralized structured logging middleware
   app.use((req, res, next) => {
     const routeMeta = normalizeApiRoute(req.method, req.originalUrl || req.url);
     if (!routeMeta) {
       next();
       return;
     }
+    const requestId = crypto.randomUUID().slice(0, 12);
+    res.setHeader('X-Request-Id', requestId);
     const startNs = process.hrtime.bigint();
     res.on('finish', () => {
       const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
@@ -675,6 +841,8 @@ async function startServer() {
       if (!existingCtx && resolvedCtx.kind === 'api_key' && resolvedCtx.apiKeyId) {
         apiKeyStore.recordUsage(resolvedCtx.apiKeyId);
       }
+
+      metricsCollector.recordHttpSample(elapsedMs, res.statusCode);
       requestStatsStore.record({
         method: req.method,
         endpointKey: routeMeta.endpointKey,
@@ -683,8 +851,69 @@ async function startServer() {
         durationMs: elapsedMs,
         authKind: resolvedCtx.kind,
       });
+
+      const cleanPath = (req.originalUrl || req.url).split('?')[0];
+      const isPollingNoise =
+        res.statusCode < 400 &&
+        req.method === 'GET' &&
+        (cleanPath.startsWith('/api/monitoring/') ||
+          cleanPath.startsWith('/api/stats/') ||
+          cleanPath === '/api/datasets/compile-status' ||
+          cleanPath === '/api/auth/status' ||
+          cleanPath === '/metrics');
+
+      if (!isPollingNoise) {
+        const level: LogLevel =
+          res.statusCode >= 500
+            ? 'error'
+            : res.statusCode >= 400 || elapsedMs > 1500
+              ? 'warn'
+              : 'info';
+        const actor =
+          resolvedCtx.user?.username ??
+          (resolvedCtx.apiKeyName ? `key:${resolvedCtx.apiKeyName}` : 'public');
+        const cacheHeader = res.getHeader('X-Cache');
+        const statusSummary =
+          res.statusCode >= 500
+            ? 'Kesalahan server'
+            : res.statusCode >= 400
+              ? 'Permintaan ditolak / tidak valid'
+              : elapsedMs > 1500
+                ? 'Respons lambat'
+                : 'OK';
+
+        systemLogStore.record({
+          level,
+          service: resolveLogService(routeMeta.category),
+          message: `${req.method} ${routeMeta.endpointKey} -> HTTP ${res.statusCode} (${statusSummary})`,
+          requestId,
+          method: req.method,
+          path: cleanPath,
+          statusCode: res.statusCode,
+          durationMs: elapsedMs,
+          actor,
+          meta: {
+            category: routeMeta.category,
+            endpointKey: routeMeta.endpointKey,
+            ...(cacheHeader ? { cache: String(cacheHeader) } : {}),
+          },
+        });
+      }
     });
     next();
+  });
+
+  // Prometheus text exposition endpoint
+  app.get('/metrics', async (_req, res) => {
+    try {
+      const body = await metricsCollector.renderPrometheusMetrics();
+      res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(body);
+    } catch (err) {
+      systemLogStore.error('monitoring', `Gagal merender Prometheus metrics: ${(err as Error).message}`);
+      res.status(500).type('text/plain').send('# error collecting metrics\n');
+    }
   });
 
   const upload = multer({
@@ -692,6 +921,99 @@ async function startServer() {
     limits: {
       fileSize: 25 * 1024 * 1024, // 25 MB max HTTP browser upload; larger files placed in data/pbf/
     },
+  });
+
+  // =========================================================================
+  // SELF-HOSTED MVT VECTOR TILE SERVER (/tiles/* - zero external tile deps)
+  // =========================================================================
+  app.use('/tiles', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  const maplibreWorkerPath = path.resolve(
+    process.cwd(),
+    'node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs',
+  );
+  app.get('/tiles/maplibre-gl-worker.mjs', (_req, res) => {
+    if (!fs.existsSync(maplibreWorkerPath)) {
+      res.status(404).type('text/plain').send('MapLibre worker script not found');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(maplibreWorkerPath);
+  });
+
+  app.get('/tiles/style.json', (req, res) => {
+    const theme = req.query.theme === 'dark' ? 'dark' : 'light';
+    const datasetId = typeof req.query.ds === 'string' && req.query.ds.trim() ? req.query.ds.trim() : undefined;
+
+    let origin: string | null = null;
+    if (typeof req.query.origin === 'string' && req.query.origin.trim()) {
+      try {
+        const parsed = new URL(req.query.origin.trim());
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          origin = parsed.origin;
+        }
+      } catch {
+        origin = null;
+      }
+    }
+
+    if (!origin) {
+      const fwdProto = req.headers['x-forwarded-proto'];
+      const proto =
+        typeof fwdProto === 'string' && fwdProto.trim()
+          ? fwdProto.split(',')[0].trim()
+          : req.protocol || 'http';
+      const fwdHost = req.headers['x-forwarded-host'];
+      const host =
+        typeof fwdHost === 'string' && fwdHost.trim()
+          ? fwdHost.split(',')[0].trim()
+          : req.get('host') || `localhost:${PORT}`;
+      origin = `${proto}://${host}`;
+    }
+
+    res.setHeader('Cache-Control', 'no-cache');
+    res.json(buildMapStyleJson(origin, theme, datasetId));
+  });
+
+  app.get('/tiles/:z/:x/:y.pbf', async (req, res) => {
+    try {
+      const z = Number(req.params.z);
+      const x = Number(req.params.x);
+      const y = Number(req.params.y);
+      if (!Number.isInteger(z) || !Number.isInteger(x) || !Number.isInteger(y)) {
+        res.status(400).json({ error: 'Koordinat tile z/x/y wajib bilangan bulat.' });
+        return;
+      }
+
+      const graph = datasetManager.getActiveGraph();
+      const tileKey = `${graph.metadata.id}:${z}:${x}:${y}`;
+      const cachedBuf = await cacheStore.getBuffer('tile', tileKey);
+      if (cachedBuf) {
+        res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Content-Type', 'application/vnd.mapbox-vector-tile');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.send(cachedBuf);
+        return;
+      }
+
+      const tileBuf = await generateVectorTile(graph, datasetManager.getPgPool(), z, x, y);
+      await cacheStore.setBuffer('tile', tileKey, tileBuf, 600);
+      res.setHeader('X-Cache', 'MISS');
+      res.setHeader('Content-Type', 'application/vnd.mapbox-vector-tile');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.send(tileBuf);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   // Public ORS v2, OpenPOIService, VROOM, and Pelias endpoints (open for QGIS ORS Tools)
@@ -702,11 +1024,13 @@ async function startServer() {
     sendOrsError(res, 404, 404, `Endpoint ORS tidak ditemukan: ${req.method} ${req.originalUrl}`);
   });
 
-  // Admin Auth endpoints (no wildcard CORS)
+  // =========================================================================
+  // MULTI-USER AUTH & SESSION ENDPOINTS
+  // =========================================================================
   app.get('/api/auth/status', async (req, res) => {
     try {
       const token = extractBearerToken(req);
-      const status = await getAdminAuthStatus(token);
+      const status = await getAuthStatus(token);
       res.json(status);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -715,37 +1039,203 @@ async function startServer() {
 
   app.post('/api/auth/setup', async (req, res) => {
     try {
+      const username = typeof req.body?.username === 'string' ? req.body.username : 'admin';
+      const displayName =
+        typeof req.body?.displayName === 'string' ? req.body.displayName : undefined;
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
       const clientKey = req.ip || 'local';
-      const issued = await setupAdminPassword(password, clientKey);
+      const issued = await setupInitialAdmin({ username, displayName, password }, clientKey);
+      systemLogStore.info('auth', `Akun Administrator awal "${issued.user.username}" berhasil dibuat.`, {
+        actor: issued.user.username,
+      });
       res.status(201).json(issued);
     } catch (err) {
       const msg = (err as Error).message;
+      systemLogStore.warn('auth', `Gagal setup admin awal: ${msg}`);
       const code = msg.includes('sudah') ? 409 : 400;
       res.status(code).json({ error: msg });
     }
   });
 
   app.post('/api/auth/login', async (req, res) => {
+    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
     try {
+      const username = typeof req.body?.username === 'string' ? req.body.username : '';
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
       const clientKey = req.ip || 'local';
-      const issued = await loginAdminPassword(password, clientKey);
+      const issued = await loginWithCredentials({ username, password }, clientKey);
+      systemLogStore.info('auth', `Login berhasil untuk "${issued.user.username}" (${issued.user.role}).`, {
+        actor: issued.user.username,
+      });
       res.json(issued);
     } catch (err) {
+      systemLogStore.warn('auth', `Login gagal untuk "${rawUser || '-'}": ${(err as Error).message}`, {
+        actor: rawUser || 'anonymous',
+      });
       res.status(401).json({ error: (err as Error).message });
     }
   });
 
+  app.get('/api/auth/me', requireAuth, (_req, res) => {
+    const ctx = res.locals.authContext as RequestAuthContext;
+    res.json({ user: ctx.user });
+  });
+
   app.post('/api/auth/logout', (req, res) => {
-    revokeAdminToken(extractBearerToken(req));
+    const token = extractBearerToken(req);
+    revokeUserToken(token);
     res.json({ ok: true });
   });
 
-  // Dataset public metadata for Map Console + full admin fields when Bearer token is valid
-  app.get('/api/datasets', async (req, res) => {
-    const token = extractBearerToken(req);
-    const isAdmin = verifyAdminToken(token) !== null;
+  // =========================================================================
+  // INTEGRATED SPATIAL SEARCH FOR MAPLIBRE CONSOLE (Auth Required + Cached)
+  // =========================================================================
+  app.get('/api/spatial/search', requireAuth, async (req, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const typeRaw = typeof req.query.type === 'string' ? req.query.type : 'all';
+      const type =
+        typeRaw === 'poi' || typeRaw === 'street' || typeRaw === 'osm' ? typeRaw : 'all';
+      const limit = Math.min(40, Math.max(1, Number(req.query.limit ?? 20) || 20));
+      const rawFocusLon = req.query.focusLon;
+      const rawFocusLat = req.query.focusLat;
+      const focusLon =
+        rawFocusLon !== undefined && rawFocusLon !== '' && Number.isFinite(Number(rawFocusLon))
+          ? Number(rawFocusLon)
+          : undefined;
+      const focusLat =
+        rawFocusLat !== undefined && rawFocusLat !== '' && Number.isFinite(Number(rawFocusLat))
+          ? Number(rawFocusLat)
+          : undefined;
+
+      if (!q) {
+        res.json({ query: '', type, total: 0, items: [] });
+        return;
+      }
+
+      const graph = datasetManager.getActiveGraph();
+      const cacheKey = hashCacheKey('spatial-search', {
+        ds: graph.metadata.id,
+        q: q.toLowerCase(),
+        type,
+        limit,
+        focusLon: focusLon !== undefined ? Number(focusLon.toFixed(3)) : null,
+        focusLat: focusLat !== undefined ? Number(focusLat.toFixed(3)) : null,
+      });
+
+      const cached = await cacheStore.getJson<Record<string, unknown>>('geocode', cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+
+      const layers =
+        type === 'poi'
+          ? ['venue']
+          : type === 'street'
+            ? ['street']
+            : undefined;
+
+      const locMatches = await graph.searchLocations(q, {
+        size: limit,
+        focusLon,
+        focusLat,
+        layers,
+      });
+
+      type SpatialResultItem = {
+        id: string;
+        kind: 'poi' | 'street' | 'address';
+        name: string;
+        label: string;
+        lon: number;
+        lat: number;
+        category: string;
+        source: 'osm' | 'custom' | 'override';
+        score: number;
+        highway?: string;
+        street?: string;
+        city?: string;
+      };
+
+      const items: SpatialResultItem[] = [];
+      const seenKeys = new Set<string>();
+
+      for (const m of locMatches) {
+        const rec = m.record;
+        if (type === 'osm' && rec.customSource === 'custom') continue;
+        const kind: SpatialResultItem['kind'] =
+          rec.layer === 'street' ? 'street' : rec.layer === 'address' ? 'address' : 'poi';
+        const dedupeKey = `${kind}:${rec.name.toLowerCase()}:${rec.lon.toFixed(3)},${rec.lat.toFixed(3)}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        items.push({
+          id: rec.id,
+          kind,
+          name: rec.name,
+          label: rec.label,
+          lon: rec.lon,
+          lat: rec.lat,
+          category: rec.categoryName || (kind === 'street' ? 'Jalan' : 'Lokasi'),
+          source: rec.customSource ?? 'osm',
+          score: m.score,
+          highway: rec.tags?.highway,
+          street: rec.street,
+          city: rec.city,
+        });
+      }
+
+      if ((type === 'all' || type === 'street' || type === 'osm') && items.length < limit) {
+        const streetCandidates = (await graph.lookupRawOsmStreets?.(q, Math.min(15, limit))) ?? [];
+        for (const st of streetCandidates) {
+          const resolvedName = customOverlayStore.resolveEdgeStreetName(
+            st.name,
+            st.osmWayId,
+            st.lon,
+            st.lat,
+          );
+          const isOverridden = resolvedName !== st.name;
+          const dedupeKey = `street:${resolvedName.toLowerCase()}:${st.lon.toFixed(3)},${st.lat.toFixed(3)}`;
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+          items.push({
+            id: st.osmWayId ? `osm:way:${st.osmWayId}` : `street:${resolvedName}:${st.lon.toFixed(4)}`,
+            kind: 'street',
+            name: resolvedName,
+            label: `${resolvedName} (${st.highway})`,
+            lon: st.lon,
+            lat: st.lat,
+            category: `Jalan (${st.highway})`,
+            source: isOverridden ? 'override' : 'osm',
+            score: resolvedName.toLowerCase().startsWith(q.toLowerCase()) ? 0.82 : 0.64,
+            highway: st.highway,
+            street: resolvedName,
+          });
+        }
+      }
+
+      items.sort((a, b) => b.score - a.score);
+      const payload = {
+        query: q,
+        type,
+        total: Math.min(limit, items.length),
+        items: items.slice(0, limit),
+      };
+      await cacheStore.setJson('geocode', cacheKey, payload, 180);
+      res.setHeader('X-Cache', 'MISS');
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // =========================================================================
+  // DATASETS & COMPILER ROUTES (Mandatory Login; Admin-Only Mutations)
+  // =========================================================================
+  app.get('/api/datasets', requireAuth, async (_req, res) => {
+    const ctx = res.locals.authContext as RequestAuthContext;
+    const isAdmin = ctx.user?.role === 'admin';
     const activeGraph = datasetManager.getActiveGraph();
     const datasets = await datasetManager.listDatasets();
     const activeSamplePoints = await activeGraph.getSamplePoints();
@@ -776,8 +1266,7 @@ async function startServer() {
     });
   });
 
-  // Protected dataset management & compilation routes
-  app.get('/api/datasets/local-files', requireAdminAuth, async (_req, res) => {
+  app.get('/api/datasets/local-files', requireRole('admin'), async (_req, res) => {
     const localFiles = await datasetManager.scanLocalPbfFiles();
     res.json({
       pbfDirectory: BASE_PBF_DIR,
@@ -785,7 +1274,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/datasets/compile-local', requireAdminAuth, async (req, res) => {
+  app.post('/api/datasets/compile-local', requireRole('admin'), async (req, res) => {
     try {
       const filename = typeof req.body?.filename === 'string' ? req.body.filename : '';
       const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
@@ -800,11 +1289,11 @@ async function startServer() {
     }
   });
 
-  app.get('/api/datasets/compile-status', requireAdminAuth, (_req, res) => {
+  app.get('/api/datasets/compile-status', requireRole('admin'), (_req, res) => {
     res.json({ status: datasetManager.getCompileStatus() });
   });
 
-  app.get('/api/datasets/active/network', async (req, res) => {
+  app.get('/api/datasets/active/network', requireAuth, async (req, res) => {
     try {
       let bbox: BoundingBox | undefined;
       if (typeof req.query.bbox === 'string') {
@@ -826,7 +1315,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/datasets/sample/download', (req, res) => {
+  app.get('/api/datasets/sample/download', requireAuth, (req, res) => {
     const kind = req.query.kind === 'interisland' ? 'interisland' : 'jakarta';
     const filePath = datasetManager.getSampleFilePath(kind);
     const filename =
@@ -834,7 +1323,7 @@ async function startServer() {
     res.download(filePath, filename);
   });
 
-  app.post('/api/datasets/upload', requireAdminAuth, upload.single('file'), async (req, res) => {
+  app.post('/api/datasets/upload', requireRole('admin'), upload.single('file'), async (req, res) => {
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: 'Tidak ada file .osm.pbf yang diunggah.' });
@@ -856,7 +1345,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/datasets/:id/activate', requireAdminAuth, async (req, res) => {
+  app.post('/api/datasets/:id/activate', requireRole('admin'), async (req, res) => {
     try {
       const metadata = await datasetManager.activateDataset(req.params.id);
       res.json({ dataset: metadata });
@@ -865,7 +1354,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/datasets/:id', requireAdminAuth, async (req, res) => {
+  app.delete('/api/datasets/:id', requireRole('admin'), async (req, res) => {
     try {
       await datasetManager.deleteDataset(req.params.id);
       res.json({ ok: true });
@@ -874,12 +1363,75 @@ async function startServer() {
     }
   });
 
-  // Public active POI category catalog (for Console filter dropdowns)
-  app.get('/api/poi-categories', (_req, res) => {
+  // Active POI category catalog for logged-in Console filter dropdowns
+  app.get('/api/poi-categories', requireAuth, (_req, res) => {
     res.json({ categories: customOverlayStore.listCategories(false) });
   });
 
-  // Protected OSM Lookup (raw PBF POIs & streets for Admin/API Key edit/override/hide workflows)
+  // =========================================================================
+  // ADMIN USER MANAGEMENT (RBAC: Admin Only) & CACHE CONTROL
+  // =========================================================================
+  app.get('/api/admin/users', requireRole('admin'), (_req, res) => {
+    res.json({ users: userStore.listUsers() });
+  });
+
+  app.post('/api/admin/users', requireRole('admin'), async (req, res) => {
+    try {
+      const username = typeof req.body?.username === 'string' ? req.body.username : '';
+      const displayName =
+        typeof req.body?.displayName === 'string' ? req.body.displayName : undefined;
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const role = req.body?.role as UserRole;
+      const user = await userStore.createUser({ username, displayName, password, role });
+      res.status(201).json({ user });
+    } catch (err) {
+      const msg = (err as Error).message;
+      res.status(msg.includes('sudah terdaftar') ? 409 : 400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/users/:id', requireRole('admin'), async (req, res) => {
+    try {
+      const actor = (res.locals.authContext as RequestAuthContext).user;
+      const id = decodeURIComponent(req.params.id);
+      const user = await userStore.updateUser(
+        id,
+        {
+          displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+          role: req.body?.role as UserRole | undefined,
+          isActive: typeof req.body?.isActive === 'boolean' ? req.body.isActive : undefined,
+          password: typeof req.body?.password === 'string' ? req.body.password : undefined,
+        },
+        actor?.id,
+      );
+      res.json({ user });
+    } catch (err) {
+      const msg = (err as Error).message;
+      res.status(msg.includes('tidak ditemukan') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/users/:id', requireRole('admin'), async (req, res) => {
+    try {
+      const actor = (res.locals.authContext as RequestAuthContext).user;
+      await userStore.deleteUser(decodeURIComponent(req.params.id), actor?.id);
+      res.json({ ok: true });
+    } catch (err) {
+      const msg = (err as Error).message;
+      res.status(msg.includes('tidak ditemukan') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/cache/flush', requireRole('admin'), async (_req, res) => {
+    const actor = (res.locals.authContext as RequestAuthContext).user?.username ?? 'admin';
+    await cacheStore.flushAll();
+    systemLogStore.info('cache', `Cache Tile MVT, Geocode, dan Routing di-flush oleh ${actor}.`, {
+      actor,
+    });
+    res.json({ ok: true, cache: cacheStore.getStats() });
+  });
+
+  // Protected OSM Lookup (raw PBF POIs & streets for Admin/Editor/API Key)
   app.get('/api/admin/osm-lookup', requireAdminOrApiKey('spatial:read'), async (req, res) => {
     try {
       const type = req.query.type === 'street' ? 'street' : 'poi';
@@ -928,7 +1480,7 @@ async function startServer() {
     }
   });
 
-  // Protected API Key Management (Admin session only)
+  // Protected API Key Management (Admin role only)
   app.get('/api/admin/api-keys', requireAdminAuth, (_req, res) => {
     res.json({ apiKeys: apiKeyStore.listKeys() });
   });
@@ -991,7 +1543,96 @@ async function startServer() {
 
   app.post('/api/stats/reset', requireAdminAuth, async (_req, res) => {
     try {
+      const actor = (res.locals.authContext as RequestAuthContext).user?.username ?? 'admin';
       await requestStatsStore.reset();
+      systemLogStore.info('monitoring', `Statistik API di-reset oleh ${actor}.`, { actor });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // =========================================================================
+  // CENTRALIZED MONITORING & LOGGING ENDPOINTS (Authenticated Users; Clear/Export Admin)
+  // =========================================================================
+  app.get('/api/monitoring/system', requireAuth, async (_req, res) => {
+    try {
+      const snapshot = await metricsCollector.collectSnapshot();
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/monitoring/logs', requireAuth, (req, res) => {
+    const levelRaw = typeof req.query.level === 'string' ? req.query.level : 'all';
+    const level: LogLevel | 'all' =
+      levelRaw === 'info' || levelRaw === 'warn' || levelRaw === 'error' ? levelRaw : 'all';
+    const serviceRaw = typeof req.query.service === 'string' ? req.query.service : 'all';
+    const allowedServices = new Set<LogService | 'all'>([
+      'all',
+      'routing',
+      'spatial',
+      'datasets',
+      'auth',
+      'cache',
+      'tiles',
+      'monitoring',
+      'system',
+    ]);
+    const service = allowedServices.has(serviceRaw as LogService | 'all')
+      ? (serviceRaw as LogService | 'all')
+      : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const since = typeof req.query.since === 'string' ? req.query.since : undefined;
+    const limit = Number(req.query.limit ?? 120) || 120;
+    const offset = Number(req.query.offset ?? 0) || 0;
+
+    res.json(systemLogStore.query({ level, service, search, since, limit, offset }));
+  });
+
+  app.get('/api/monitoring/logs/export', requireRole('admin'), (req, res) => {
+    const format = req.query.format === 'csv' ? 'csv' : 'json';
+    const levelRaw = typeof req.query.level === 'string' ? req.query.level : 'all';
+    const level: LogLevel | 'all' =
+      levelRaw === 'info' || levelRaw === 'warn' || levelRaw === 'error' ? levelRaw : 'all';
+    const serviceRaw = typeof req.query.service === 'string' ? req.query.service : 'all';
+    const service =
+      serviceRaw === 'routing' ||
+      serviceRaw === 'spatial' ||
+      serviceRaw === 'datasets' ||
+      serviceRaw === 'auth' ||
+      serviceRaw === 'cache' ||
+      serviceRaw === 'tiles' ||
+      serviceRaw === 'monitoring' ||
+      serviceRaw === 'system'
+        ? serviceRaw
+        : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+
+    const payload = systemLogStore.exportLogs(format, { level, service, search });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="nusantararoute-logs-${stamp}.csv"`,
+      );
+      res.send(payload);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="nusantararoute-logs-${stamp}.json"`,
+    );
+    res.send(payload);
+  });
+
+  app.post('/api/monitoring/logs/clear', requireRole('admin'), async (_req, res) => {
+    try {
+      const actor = (res.locals.authContext as RequestAuthContext).user?.username ?? 'admin';
+      await systemLogStore.clearLogs(actor);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1001,7 +1642,7 @@ async function startServer() {
   // Programmatic Spatial Data REST API (/api/v1/*)
   app.use('/api/v1', buildSpatialV1Router());
 
-  // Protected Custom POI Categories CRUD (Admin Session or API Key)
+  // Protected Custom POI Categories CRUD (Admin/Editor Session or API Key)
   app.get('/api/custom/categories', requireAdminOrApiKey('spatial:read'), (_req, res) => {
     res.json({ categories: customOverlayStore.listCategories(true) });
   });
@@ -1055,7 +1696,7 @@ async function startServer() {
     }
   });
 
-  // Protected Custom POIs & OSM POI Overrides CRUD (Admin Session or API Key)
+  // Protected Custom POIs & OSM POI Overrides CRUD (Admin/Editor Session or API Key)
   app.get('/api/custom/pois', requireAdminOrApiKey('spatial:read'), (req, res) => {
     const kindRaw = typeof req.query.kind === 'string' ? req.query.kind : 'all';
     const kind =
@@ -1126,7 +1767,7 @@ async function startServer() {
     }
   });
 
-  // Protected Custom Streets & OSM Street Name Overrides CRUD (Admin Session or API Key)
+  // Protected Custom Streets & OSM Street Name Overrides CRUD (Admin/Editor Session or API Key)
   app.get('/api/custom/streets', requireAdminOrApiKey('spatial:read'), (req, res) => {
     const kindRaw = typeof req.query.kind === 'string' ? req.query.kind : 'all';
     const kind =
@@ -1222,18 +1863,27 @@ async function startServer() {
 
 process.on('uncaughtException', (err) => {
   console.error('Uncaught exception in NusantaraRoute server:', err);
+  systemLogStore.error('system', `Uncaught exception: ${err.message}`, {
+    meta: { name: err.name },
+  });
   datasetManager.markCrashInterrupted(err);
-  process.exit(1);
+  void systemLogStore.flush().finally(() => process.exit(1));
 });
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled rejection in NusantaraRoute server:', reason);
+  systemLogStore.error('system', `Unhandled rejection: ${String(reason)}`);
   datasetManager.markCrashInterrupted(reason);
 });
 
 process.on('SIGTERM', () => {
   datasetManager.markCrashInterrupted(new Error('Proses server dihentikan (SIGTERM)'));
-  void Promise.allSettled([requestStatsStore.flush(), apiKeyStore.flushUsageCounters()]).finally(() => {
+  systemLogStore.info('system', 'Server menerima sinyal SIGTERM, menyimpan log dan statistik.');
+  void Promise.allSettled([
+    requestStatsStore.flush(),
+    systemLogStore.flush(),
+    apiKeyStore.flushUsageCounters(),
+  ]).finally(() => {
     process.exit(0);
   });
 });

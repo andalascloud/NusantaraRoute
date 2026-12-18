@@ -1,40 +1,42 @@
 import {
+  DatabaseZap,
   Edit3,
   EyeOff,
   FolderKanban,
   KeyRound,
-  LogOut,
   MapPin,
   Plus,
   RotateCcw,
   Route,
   Search,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
-  AdminAuthStatus,
   CustomPoiCategory,
   CustomPoiRecord,
   CustomStreetRecord,
   OsmDatasetMetadata,
   OsmPoiLookupItem,
   OsmStreetLookupItem,
+  UserRole,
 } from '../types/api';
-import { AdminAuthGate } from './AdminAuthGate';
 import { ApiKeysPanel } from './ApiKeysPanel';
 import { ApiStatsPanel } from './ApiStatsPanel';
 import { MapCanvas, type MapMarkerInput } from './MapCanvas';
+import { UserManagementPanel } from './UserManagementPanel';
 
 interface SpatialEditorViewProps {
   activeDataset: OsmDatasetMetadata | null;
-  authToken: string | null;
-  authStatus: AdminAuthStatus | null;
-  onAuthTokenChange: (token: string | null) => Promise<void>;
+  authToken: string;
+  userRole: UserRole;
+  currentUserId: string;
+  onAuthExpired: () => Promise<void>;
   onOverlayChanged: () => void;
 }
 
-type EditorTab = 'pois' | 'categories' | 'streets' | 'apikeys';
+type EditorTab = 'pois' | 'categories' | 'streets' | 'apikeys' | 'users';
 type KindFilter = 'all' | 'custom' | 'override' | 'hidden';
 
 function escapeHtml(text: string): string {
@@ -61,13 +63,16 @@ const HIGHWAY_OPTIONS = [
 export function SpatialEditorView({
   activeDataset,
   authToken,
-  authStatus,
-  onAuthTokenChange,
+  userRole,
+  currentUserId,
+  onAuthExpired,
   onOverlayChanged,
 }: SpatialEditorViewProps) {
+  const isAdmin = userRole === 'admin';
   const [subTab, setSubTab] = useState<EditorTab>('pois');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [flushingCache, setFlushingCache] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -130,7 +135,6 @@ export function SpatialEditorView({
 
   const authFetch = useCallback(
     async (url: string, init?: RequestInit) => {
-      if (!authToken) throw new Error('Autentikasi admin diperlukan.');
       const res = await fetch(url, {
         ...init,
         headers: {
@@ -139,8 +143,8 @@ export function SpatialEditorView({
         },
       });
       if (res.status === 401) {
-        await onAuthTokenChange(null);
-        throw new Error('Sesi admin kedaluwarsa. Silakan masuk kembali.');
+        await onAuthExpired();
+        throw new Error('Sesi login kedaluwarsa. Silakan masuk kembali.');
       }
       const json = await res.json();
       if (!res.ok) {
@@ -148,11 +152,10 @@ export function SpatialEditorView({
       }
       return json;
     },
-    [authToken, onAuthTokenChange],
+    [authToken, onAuthExpired],
   );
 
   const loadAllOverlayData = useCallback(async () => {
-    if (!authToken) return;
     setLoading(true);
     try {
       const [catRes, poiRes, strRes] = await Promise.all([
@@ -168,13 +171,17 @@ export function SpatialEditorView({
     } finally {
       setLoading(false);
     }
-  }, [authToken, authFetch]);
+  }, [authFetch]);
 
   useEffect(() => {
-    if (authToken) {
-      void loadAllOverlayData();
+    void loadAllOverlayData();
+  }, [loadAllOverlayData]);
+
+  useEffect(() => {
+    if (!isAdmin && (subTab === 'apikeys' || subTab === 'users')) {
+      setSubTab('pois');
     }
-  }, [authToken, loadAllOverlayData]);
+  }, [isAdmin, subTab]);
 
   const activeCategories = useMemo(
     () => categories.filter((c) => !c.isDeleted),
@@ -684,14 +691,19 @@ export function SpatialEditorView({
     }
   };
 
-  const handleLogout = async () => {
-    if (authToken) {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
-      }).catch(() => undefined);
+  const handleFlushCache = async () => {
+    if (!isAdmin) return;
+    setFlushingCache(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await authFetch('/api/admin/cache/flush', { method: 'POST' });
+      setSuccessMsg('Seluruh cache Redis & memori lokal (Tile MVT, Geocode, Routing) berhasil di-invalidate.');
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setFlushingCache(false);
     }
-    await onAuthTokenChange(null);
   };
 
   const filteredPois = useMemo(() => {
@@ -809,44 +821,26 @@ export function SpatialEditorView({
     streetNameInput,
   ]);
 
-  if (!authToken) {
-    return (
-      <div className="flex-1 overflow-y-auto bg-slate-50">
-        <div className="max-w-4xl mx-auto px-6 py-10 space-y-6">
-          <div className="border-b border-slate-200 pb-5">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              Kelola POI, Kategori POI &amp; Nama Jalan
-            </h1>
-            <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-              Seluruh perubahan disimpan di tabel terpisah sehingga tidak tertimpa saat pembaruan
-              database dari file <code className="text-slate-900 font-medium">.osm.pbf</code>{' '}
-              terbaru dan otomatis tampil bersama data OSM.
-            </p>
-          </div>
+  const isFullWidthTab = subTab === 'apikeys' || subTab === 'users';
 
-          <AdminAuthGate
-            authStatus={authStatus}
-            description="Masukkan kata sandi admin untuk menambah, mengedit, atau menyembunyikan POI, kategori POI, serta nama jalan."
-            onAuthenticated={async (token, setupMode) => {
-              await onAuthTokenChange(token);
-              setSuccessMsg(
-                setupMode
-                  ? 'Kata sandi admin berhasil ditetapkan dan sesi dibuka.'
-                  : 'Sesi admin berhasil dibuka.',
-              );
-            }}
-          />
-        </div>
-      </div>
-    );
-  }
+  const visibleTabs = [
+    { id: 'pois' as const, label: 'POI', icon: MapPin },
+    { id: 'categories' as const, label: 'Kategori POI', icon: FolderKanban },
+    { id: 'streets' as const, label: 'Nama Jalan', icon: Route },
+    ...(isAdmin
+      ? [
+          { id: 'apikeys' as const, label: 'API Key & Cache', icon: KeyRound },
+          { id: 'users' as const, label: 'Pengguna', icon: Users },
+        ]
+      : []),
+  ];
 
   return (
     <div className="flex-1 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden bg-slate-50">
-      {/* Left Management Workspace (expands to full width on API Key & Statistik tab) */}
+      {/* Left Management Workspace (expands to full width on Admin API/Users tabs) */}
       <aside
         className={
-          subTab === 'apikeys'
+          isFullWidthTab
             ? 'w-full flex-1 bg-slate-50 flex flex-col lg:h-full lg:overflow-hidden'
             : 'w-full lg:w-[540px] xl:w-[580px] bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col shrink-0 lg:h-full lg:overflow-hidden'
         }
@@ -855,7 +849,7 @@ export function SpatialEditorView({
         <div className="px-5 py-4 bg-white border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h1 className="text-base font-bold text-slate-900 truncate">
-              Kelola Data Spasial &amp; Akses API
+              Kelola Data Spasial{isAdmin ? ', API Key & Pengguna' : ''}
             </h1>
             <div className="text-xs text-slate-500 truncate mt-0.5">
               <span>{pois.length} POI</span>
@@ -867,27 +861,27 @@ export function SpatialEditorView({
               <span>Aman lintas update PBF</span>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Keluar Admin</span>
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              disabled={flushingCache}
+              onClick={() => void handleFlushCache()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <DatabaseZap className="w-3.5 h-3.5 text-blue-600" />
+              <span>{flushingCache ? 'Membersihkan...' : 'Flush Cache'}</span>
+            </button>
+          )}
         </div>
 
         {/* Sub-tab Switcher */}
         <div className="px-5 pt-3 pb-2 bg-white border-b border-slate-200 shrink-0">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-md">
-            {(
-              [
-                { id: 'pois', label: 'POI', icon: MapPin },
-                { id: 'categories', label: 'Kategori POI', icon: FolderKanban },
-                { id: 'streets', label: 'Nama Jalan', icon: Route },
-                { id: 'apikeys', label: 'API Key & Stats', icon: KeyRound },
-              ] as const
-            ).map((t) => {
+          <div
+            className={`grid gap-1 p-1 bg-slate-100 rounded-md ${
+              isAdmin ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-3'
+            }`}
+          >
+            {visibleTabs.map((t) => {
               const Icon = t.icon;
               const active = subTab === t.id;
               return (
@@ -1872,39 +1866,37 @@ export function SpatialEditorView({
             </>
           )}
 
-          {/* ===================== TAB 4: API KEYS & STATS ===================== */}
-          {subTab === 'apikeys' && (
+          {/* ===================== TAB 4: API KEYS, CACHE & STATS (Admin) ===================== */}
+          {subTab === 'apikeys' && isAdmin && (
             <div className="max-w-6xl mx-auto py-2 space-y-8">
-              <ApiKeysPanel
-                authToken={authToken}
-                onAuthExpired={async () => {
-                  await onAuthTokenChange(null);
-                }}
-              />
+              <ApiKeysPanel authToken={authToken} onAuthExpired={onAuthExpired} />
               <div className="pt-4 border-t border-slate-200 space-y-4">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    Statistik Request API Detail (Admin)
+                    Statistik Request API &amp; Performa Cache Redis (Admin)
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Menampilkan rincian seluruh endpoint, distribusi status HTTP, sumber autentikasi, dan kontrol reset statistik.
+                    Menampilkan rincian seluruh endpoint, distribusi status HTTP, hit rate cache Redis, dan kontrol reset statistik.
                   </p>
                 </div>
-                <ApiStatsPanel
-                  mode="admin"
-                  authToken={authToken}
-                  onAuthExpired={async () => {
-                    await onAuthTokenChange(null);
-                  }}
-                />
+                <ApiStatsPanel mode="admin" authToken={authToken} onAuthExpired={onAuthExpired} />
               </div>
             </div>
+          )}
+
+          {/* ===================== TAB 5: USER MANAGEMENT RBAC (Admin) ===================== */}
+          {subTab === 'users' && isAdmin && (
+            <UserManagementPanel
+              authToken={authToken}
+              currentUserId={currentUserId}
+              onAuthExpired={onAuthExpired}
+            />
           )}
         </div>
       </aside>
 
       {/* Interactive Map Picker & Preview Canvas */}
-      {subTab !== 'apikeys' && (
+      {!isFullWidthTab && (
         <MapCanvas
           dataset={activeDataset}
           activeService="geocode"

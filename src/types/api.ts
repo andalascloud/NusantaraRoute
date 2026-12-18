@@ -11,7 +11,7 @@ export type ConsoleService =
   | 'optimization'
   | 'geocode';
 
-export type NavTab = 'console' | 'datasets' | 'spatial' | 'docs' | 'qgis';
+export type NavTab = 'console' | 'datasets' | 'spatial' | 'monitoring' | 'docs' | 'qgis';
 
 export interface StorageStatus {
   storageMode: 'postgres-pgrouting' | 'disk-csr';
@@ -20,10 +20,62 @@ export interface StorageStatus {
   pgroutingVersion: string | null;
 }
 
-export interface AdminAuthStatus {
+export type UserRole = 'admin' | 'editor' | 'viewer';
+
+export interface UserPublicRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  isActive: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthStatusResponse {
   configured: boolean;
-  mode: 'env' | 'setup-claimed' | 'unconfigured';
+  needsInitialSetup: boolean;
+  mode: 'env-bootstrap' | 'users-db' | 'unconfigured';
   authenticated: boolean;
+  user: UserPublicRecord | null;
+  totalUsers: number;
+}
+
+export type AdminAuthStatus = AuthStatusResponse;
+
+export interface SpatialSearchItem {
+  id: string;
+  kind: 'poi' | 'street' | 'address';
+  name: string;
+  label: string;
+  lon: number;
+  lat: number;
+  category: string;
+  source: 'osm' | 'custom' | 'override';
+  score: number;
+  highway?: string;
+  street?: string;
+  city?: string;
+}
+
+export interface CacheStatsSnapshot {
+  backend: 'redis' | 'memory';
+  connected: boolean;
+  redisConfigured: boolean;
+  overlayVersion: number;
+  streetVersion: number;
+  datasetRevision: number;
+  hits: number;
+  misses: number;
+  hitRatePercent: number;
+  tileHits: number;
+  tileMisses: number;
+  geocodeHits: number;
+  geocodeMisses: number;
+  routeHits: number;
+  routeMisses: number;
+  memoryEntries: number;
 }
 
 export interface CustomPoiCategory {
@@ -212,6 +264,7 @@ export type ApiStatCategory =
   | 'optimization'
   | 'geocode'
   | 'pois'
+  | 'tiles'
   | 'spatial_api'
   | 'datasets'
   | 'health'
@@ -222,6 +275,7 @@ export interface ApiRequestStatsSummary {
   storageBackend: 'postgres' | 'disk';
   daysFilter: number | null;
   lastUpdatedAt: string | null;
+  cache?: CacheStatsSnapshot;
   totals: {
     totalRequests: number;
     success2xx: number;
@@ -278,4 +332,113 @@ export interface ApiRequestStatsAdminDetail extends ApiRequestStatsSummary {
     admin: number;
   };
   apiKeys: ApiKeyPublicRecord[];
+}
+
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export type LogService =
+  | 'routing'
+  | 'spatial'
+  | 'datasets'
+  | 'auth'
+  | 'cache'
+  | 'tiles'
+  | 'monitoring'
+  | 'system';
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: string;
+  level: LogLevel;
+  service: LogService;
+  message: string;
+  requestId?: string;
+  method?: string;
+  path?: string;
+  statusCode?: number;
+  durationMs?: number;
+  actor?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface LogsQueryResult {
+  logs: SystemLogEntry[];
+  total: number;
+  counts: {
+    all: number;
+    info: number;
+    warn: number;
+    error: number;
+  };
+  storageBackend: 'postgres' | 'disk';
+}
+
+export interface SystemMetricsSnapshot {
+  timestamp: string;
+  hostname: string;
+  nodeVersion: string;
+  platform: string;
+  pid: number;
+  uptimeSeconds: number;
+  cpu: {
+    cores: number;
+    model: string;
+    processPercent: number;
+    loadAvg1m: number;
+    loadAvg5m: number;
+    loadAvg15m: number;
+  };
+  memory: {
+    rssBytes: number;
+    heapUsedBytes: number;
+    heapTotalBytes: number;
+    externalBytes: number;
+    osTotalBytes: number;
+    osFreeBytes: number;
+    osUsedPercent: number;
+  };
+  eventLoop: {
+    meanMs: number;
+    p50Ms: number;
+    p95Ms: number;
+    maxMs: number;
+  };
+  http: {
+    requestsPerMinute: number;
+    requestsLast1m: number;
+    requestsLast5m: number;
+    avgLatencyMs5m: number;
+    p95LatencyMs5m: number;
+    errorRatePercent5m: number;
+    errorsLast5m: number;
+    totalRequestsAllTime: number;
+  };
+  storage: {
+    mode: 'postgres-pgrouting' | 'disk-csr';
+    postgresUp: boolean;
+    postgresPingMs: number | null;
+    poolTotal: number;
+    poolIdle: number;
+    poolWaiting: number;
+    postgisVersion: string | null;
+    pgroutingVersion: string | null;
+  };
+  cache: CacheStatsSnapshot;
+  dataset: {
+    activeId: string | null;
+    activeName: string | null;
+    routableNodes: number;
+    routableEdges: number;
+    poiCount: number;
+    ferryEdges: number;
+    loadedCount: number;
+    compilePhase: CompilePhase;
+    compileProgressPercent: number;
+  };
+  logs: {
+    all: number;
+    info: number;
+    warn: number;
+    error: number;
+  };
 }

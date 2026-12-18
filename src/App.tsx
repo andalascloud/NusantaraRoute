@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiDocsView } from './components/ApiDocsView';
 import { DatasetManagerView } from './components/DatasetManagerView';
+import { LoginScreen } from './components/LoginScreen';
+import { MonitoringView } from './components/MonitoringView';
 import { QgisGuideView } from './components/QgisGuideView';
 import { RoutingConsoleView } from './components/RoutingConsoleView';
 import { SpatialEditorView } from './components/SpatialEditorView';
 import { TopBar } from './components/TopBar';
 import type {
-  AdminAuthStatus,
+  AuthStatusResponse,
   CompileJobStatus,
   ConsoleService,
   LocalPbfFileInfo,
   NavTab,
   OsmDatasetMetadata,
   StorageStatus,
+  UserPublicRecord,
 } from './types/api';
 
 export default function App() {
@@ -24,79 +27,148 @@ export default function App() {
   const [pbfDirectory, setPbfDirectory] = useState<string>('data/pbf');
   const [compileStatus, setCompileStatus] = useState<CompileJobStatus | null>(null);
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+
   const [authToken, setAuthToken] = useState<string | null>(null);
-  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [authUser, setAuthUser] = useState<UserPublicRecord | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [categoriesVersion, setCategoriesVersion] = useState(0);
 
   const fetchAuthStatus = useCallback(async (tokenOverride?: string | null) => {
-    const token = tokenOverride !== undefined ? tokenOverride : authToken;
     try {
-      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const headers: HeadersInit = tokenOverride
+        ? { Authorization: `Bearer ${tokenOverride}` }
+        : {};
       const res = await fetch('/api/auth/status', { headers });
-      if (!res.ok) return;
-      const st = (await res.json()) as AdminAuthStatus;
+      if (!res.ok) return null;
+      const st = (await res.json()) as AuthStatusResponse;
       setAuthStatus(st);
-      if (token && !st.authenticated) {
+      if (tokenOverride && (!st.authenticated || !st.user)) {
         setAuthToken(null);
+        setAuthUser(null);
       }
+      return st;
     } catch {
-      // ignore transient auth check error
+      return null;
+    } finally {
+      setAuthChecking(false);
     }
-  }, [authToken]);
+  }, []);
 
-  const fetchDatasets = useCallback(async (tokenOverride?: string | null) => {
-    const token = tokenOverride !== undefined ? tokenOverride : authToken;
-    try {
-      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
-      const res = await fetch('/api/datasets', { headers });
-      if (!res.ok) throw new Error('Gagal memuat daftar dataset PBF dari server.');
-      const data = await res.json();
-      setActiveDataset(data.active ?? null);
-      setDatasets(data.datasets ?? []);
-      setStorageStatus(data.storage ?? null);
-      setLocalFiles(data.localFiles ?? []);
-      setPbfDirectory(data.pbfDirectory ?? 'data/pbf');
-      setCompileStatus(data.compileStatus ?? null);
-      setLoadError(null);
-    } catch (err) {
-      setLoadError((err as Error).message);
-    }
-  }, [authToken]);
+  const fetchDatasets = useCallback(
+    async (tokenOverride?: string | null) => {
+      const token = tokenOverride !== undefined ? tokenOverride : authToken;
+      if (!token) return;
+      try {
+        const res = await fetch('/api/datasets', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.status === 401) {
+          setAuthToken(null);
+          setAuthUser(null);
+          await fetchAuthStatus(null);
+          return;
+        }
+        if (!res.ok) throw new Error('Gagal memuat daftar dataset PBF dari server.');
+        const data = await res.json();
+        setActiveDataset(data.active ?? null);
+        setDatasets(data.datasets ?? []);
+        setStorageStatus(data.storage ?? null);
+        setLocalFiles(data.localFiles ?? []);
+        setPbfDirectory(data.pbfDirectory ?? 'data/pbf');
+        setCompileStatus(data.compileStatus ?? null);
+        setLoadError(null);
+      } catch (err) {
+        setLoadError((err as Error).message);
+      }
+    },
+    [authToken, fetchAuthStatus],
+  );
 
   useEffect(() => {
-    void fetchAuthStatus();
-    void fetchDatasets();
-  }, [fetchAuthStatus, fetchDatasets]);
+    void fetchAuthStatus(null);
+  }, [fetchAuthStatus]);
 
-  const handleAuthTokenChange = useCallback(
-    async (nextToken: string | null) => {
-      setAuthToken(nextToken);
-      await Promise.all([fetchAuthStatus(nextToken), fetchDatasets(nextToken)]);
+  useEffect(() => {
+    if (authToken) {
+      void fetchDatasets(authToken);
+    }
+  }, [authToken, fetchDatasets]);
+
+  useEffect(() => {
+    if (authUser?.role === 'viewer' && activeTab === 'spatial') {
+      setActiveTab('console');
+    }
+  }, [authUser, activeTab]);
+
+  const handleLoginSuccess = useCallback(
+    async (token: string, user: UserPublicRecord) => {
+      setAuthToken(token);
+      setAuthUser(user);
+      setActiveTab('console');
+      await Promise.all([fetchAuthStatus(token), fetchDatasets(token)]);
     },
     [fetchAuthStatus, fetchDatasets],
   );
+
+  const handleLogout = useCallback(async () => {
+    const tokenToRevoke = authToken;
+    setAuthToken(null);
+    setAuthUser(null);
+    setDatasets([]);
+    setActiveDataset(null);
+    setLoadError(null);
+    try {
+      if (tokenToRevoke) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenToRevoke}` },
+        });
+      }
+    } finally {
+      await fetchAuthStatus(null);
+    }
+  }, [authToken, fetchAuthStatus]);
 
   const handleTryServiceFromDocs = (service: ConsoleService) => {
     setActiveService(service);
     setActiveTab('console');
   };
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center text-xs text-slate-500">
+        Memeriksa status autentikasi server...
+      </div>
+    );
+  }
+
+  if (!authToken || !authUser) {
+    return <LoginScreen authStatus={authStatus} onAuthenticated={handleLoginSuccess} />;
+  }
+
+  const mobileNavItems: { id: NavTab; label: string }[] = [
+    { id: 'console', label: 'Konsol Peta' },
+    { id: 'datasets', label: 'Dataset PBF' },
+    ...(authUser.role !== 'viewer' ? [{ id: 'spatial' as const, label: 'Kelola Data' }] : []),
+    { id: 'monitoring', label: 'Monitoring' },
+    { id: 'docs', label: 'Dokumentasi API' },
+    { id: 'qgis', label: 'Panduan QGIS' },
+  ];
+
   return (
     <div className="h-screen w-full flex flex-col overflow-y-auto md:overflow-hidden bg-slate-50 text-slate-900">
-      <TopBar activeTab={activeTab} onTabChange={setActiveTab} />
+      <TopBar
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        user={authUser}
+        onLogout={handleLogout}
+      />
 
       {/* Mobile navigation fallback */}
       <nav className="flex md:hidden border-b border-slate-200 bg-white px-4 gap-4 overflow-x-auto shrink-0">
-        {(
-          [
-            { id: 'console', label: 'Konsol Peta' },
-            { id: 'datasets', label: 'Dataset PBF' },
-            { id: 'spatial', label: 'Kelola Data' },
-            { id: 'docs', label: 'Dokumentasi API' },
-            { id: 'qgis', label: 'Panduan QGIS' },
-          ] as const
-        ).map((item) => (
+        {mobileNavItems.map((item) => (
           <button
             key={item.id}
             type="button"
@@ -124,6 +196,7 @@ export default function App() {
           activeService={activeService}
           onServiceChange={setActiveService}
           categoriesRefreshKey={categoriesVersion}
+          authToken={authToken}
         />
       )}
 
@@ -136,25 +209,32 @@ export default function App() {
           initialCompileStatus={compileStatus}
           storageStatus={storageStatus}
           authToken={authToken}
-          authStatus={authStatus}
-          onAuthTokenChange={handleAuthTokenChange}
-          onDatasetsUpdated={() => fetchDatasets()}
+          userRole={authUser.role}
+          onAuthExpired={handleLogout}
+          onDatasetsUpdated={() => fetchDatasets(authToken)}
         />
       )}
 
-      {activeTab === 'spatial' && (
+      {activeTab === 'spatial' && authUser.role !== 'viewer' && (
         <SpatialEditorView
           activeDataset={activeDataset}
           authToken={authToken}
-          authStatus={authStatus}
-          onAuthTokenChange={handleAuthTokenChange}
+          userRole={authUser.role}
+          currentUserId={authUser.id}
+          onAuthExpired={handleLogout}
           onOverlayChanged={() => setCategoriesVersion((v) => v + 1)}
         />
       )}
 
-      {activeTab === 'docs' && (
-        <ApiDocsView onTryService={handleTryServiceFromDocs} />
+      {activeTab === 'monitoring' && (
+        <MonitoringView
+          authToken={authToken}
+          userRole={authUser.role}
+          onAuthExpired={handleLogout}
+        />
       )}
+
+      {activeTab === 'docs' && <ApiDocsView onTryService={handleTryServiceFromDocs} />}
 
       {activeTab === 'qgis' && <QgisGuideView />}
     </div>

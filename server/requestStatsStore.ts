@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Pool } from 'pg';
 import { apiKeyStore } from './apiKeyStore.ts';
+import { cacheStore } from './cacheStore.ts';
 import type {
   ApiRequestStatsAdminDetail,
   ApiRequestStatsSummary,
@@ -24,10 +25,11 @@ const CATEGORY_LABELS: Record<ApiStatCategory, string> = {
   optimization: 'Optimasi VRP',
   geocode: 'Geocode & Pencarian',
   pois: 'POIs Gateway',
+  tiles: 'Vector Tiles (MVT)',
   spatial_api: 'API Data Spasial',
   datasets: 'Dataset PBF',
   health: 'Health & Status',
-  admin: 'Admin & API Keys',
+  admin: 'Admin, Akun & API Keys',
   stats: 'Statistik API',
 };
 
@@ -61,6 +63,7 @@ export function normalizeApiRoute(
     clean.startsWith('/@') ||
     clean.startsWith('/node_modules/') ||
     clean.endsWith('.js') ||
+    clean.endsWith('.mjs') ||
     clean.endsWith('.ts') ||
     clean.endsWith('.tsx') ||
     clean.endsWith('.css') ||
@@ -185,9 +188,29 @@ export function normalizeApiRoute(
     return { endpointKey: '/api/datasets/{id}', category: 'datasets' };
   }
 
-  // Admin & Auth
+  // Self-hosted Vector Tiles & Spatial Search
+  if (clean === '/tiles/style.json') {
+    return { endpointKey: '/tiles/style.json', category: 'tiles' };
+  }
+  if (/^\/tiles\/\d+\/\d+\/\d+\.pbf$/.test(clean)) {
+    return { endpointKey: '/tiles/{z}/{x}/{y}.pbf', category: 'tiles' };
+  }
+  if (clean === '/api/spatial/search') {
+    return { endpointKey: '/api/spatial/search', category: 'geocode' };
+  }
+
+  // Admin & Auth & Users
   if (clean.startsWith('/api/auth/')) {
     return { endpointKey: clean, category: 'admin' };
+  }
+  if (clean === '/api/admin/users') {
+    return { endpointKey: '/api/admin/users', category: 'admin' };
+  }
+  if (/^\/api\/admin\/users\/[^/]+$/.test(clean)) {
+    return { endpointKey: '/api/admin/users/{id}', category: 'admin' };
+  }
+  if (clean === '/api/admin/cache/flush') {
+    return { endpointKey: '/api/admin/cache/flush', category: 'admin' };
   }
   if (clean === '/api/admin/osm-lookup' || clean === '/api/admin/api-keys') {
     return { endpointKey: clean, category: 'admin' };
@@ -199,8 +222,11 @@ export function normalizeApiRoute(
     return { endpointKey: '/api/admin/api-keys/{id}', category: 'admin' };
   }
 
-  // Stats endpoints
+  // Stats & Monitoring endpoints
   if (clean === '/api/stats/summary' || clean === '/api/stats/requests' || clean === '/api/stats/reset') {
+    return { endpointKey: clean, category: 'stats' };
+  }
+  if (clean === '/metrics' || clean.startsWith('/api/monitoring/')) {
     return { endpointKey: clean, category: 'stats' };
   }
 
@@ -703,6 +729,7 @@ class RequestStatsStore {
       storageBackend: this.pool ? 'postgres' : 'disk',
       daysFilter,
       lastUpdatedAt: this.lastUpdatedAt,
+      cache: cacheStore.getStats(),
       totals: {
         totalRequests,
         success2xx,

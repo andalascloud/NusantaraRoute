@@ -183,6 +183,59 @@ export interface OsmStreetCandidate {
   lat: number;
 }
 
+export type UserRole = 'admin' | 'editor' | 'viewer';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  passwordHash: string;
+  isActive: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserPublicRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  isActive: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthStatusResponse {
+  configured: boolean;
+  needsInitialSetup: boolean;
+  mode: 'users-db' | 'env-bootstrap' | 'unconfigured';
+  authenticated: boolean;
+  user: UserPublicRecord | null;
+  totalUsers: number;
+}
+
+export interface CacheStatsSnapshot {
+  backend: 'redis' | 'memory';
+  connected: boolean;
+  redisConfigured: boolean;
+  overlayVersion: number;
+  streetVersion: number;
+  datasetRevision: number;
+  hits: number;
+  misses: number;
+  hitRatePercent: number;
+  tileHits: number;
+  tileMisses: number;
+  geocodeHits: number;
+  geocodeMisses: number;
+  routeHits: number;
+  routeMisses: number;
+  memoryEntries: number;
+}
+
 export type ApiKeyScope = 'spatial:read' | 'spatial:write';
 
 export interface ApiKeyRecord {
@@ -217,6 +270,7 @@ export type ApiStatCategory =
   | 'optimization'
   | 'geocode'
   | 'pois'
+  | 'tiles'
   | 'spatial_api'
   | 'datasets'
   | 'health'
@@ -261,6 +315,7 @@ export interface ApiRequestStatsSummary {
   storageBackend: 'postgres' | 'disk';
   daysFilter: number | null;
   lastUpdatedAt: string | null;
+  cache?: CacheStatsSnapshot;
   totals: {
     totalRequests: number;
     success2xx: number;
@@ -313,6 +368,115 @@ export interface ApiRequestStatsAdminDetail extends ApiRequestStatsSummary {
     admin: number;
   };
   apiKeys: ApiKeyPublicRecord[];
+}
+
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export type LogService =
+  | 'routing'
+  | 'spatial'
+  | 'datasets'
+  | 'auth'
+  | 'cache'
+  | 'tiles'
+  | 'monitoring'
+  | 'system';
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: string;
+  level: LogLevel;
+  service: LogService;
+  message: string;
+  requestId?: string;
+  method?: string;
+  path?: string;
+  statusCode?: number;
+  durationMs?: number;
+  actor?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface LogsQueryResult {
+  logs: SystemLogEntry[];
+  total: number;
+  counts: {
+    all: number;
+    info: number;
+    warn: number;
+    error: number;
+  };
+  storageBackend: 'postgres' | 'disk';
+}
+
+export interface SystemMetricsSnapshot {
+  timestamp: string;
+  hostname: string;
+  nodeVersion: string;
+  platform: string;
+  pid: number;
+  uptimeSeconds: number;
+  cpu: {
+    cores: number;
+    model: string;
+    processPercent: number;
+    loadAvg1m: number;
+    loadAvg5m: number;
+    loadAvg15m: number;
+  };
+  memory: {
+    rssBytes: number;
+    heapUsedBytes: number;
+    heapTotalBytes: number;
+    externalBytes: number;
+    osTotalBytes: number;
+    osFreeBytes: number;
+    osUsedPercent: number;
+  };
+  eventLoop: {
+    meanMs: number;
+    p50Ms: number;
+    p95Ms: number;
+    maxMs: number;
+  };
+  http: {
+    requestsPerMinute: number;
+    requestsLast1m: number;
+    requestsLast5m: number;
+    avgLatencyMs5m: number;
+    p95LatencyMs5m: number;
+    errorRatePercent5m: number;
+    errorsLast5m: number;
+    totalRequestsAllTime: number;
+  };
+  storage: {
+    mode: 'postgres-pgrouting' | 'disk-csr';
+    postgresUp: boolean;
+    postgresPingMs: number | null;
+    poolTotal: number;
+    poolIdle: number;
+    poolWaiting: number;
+    postgisVersion: string | null;
+    pgroutingVersion: string | null;
+  };
+  cache: CacheStatsSnapshot;
+  dataset: {
+    activeId: string | null;
+    activeName: string | null;
+    routableNodes: number;
+    routableEdges: number;
+    poiCount: number;
+    ferryEdges: number;
+    loadedCount: number;
+    compilePhase: CompilePhase;
+    compileProgressPercent: number;
+  };
+  logs: {
+    all: number;
+    info: number;
+    warn: number;
+    error: number;
+  };
 }
 
 export interface RoutingGraphStore {

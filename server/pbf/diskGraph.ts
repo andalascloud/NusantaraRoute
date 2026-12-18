@@ -693,54 +693,75 @@ export class DiskRoutingGraph implements RoutingGraphStore {
     const minGy = Math.floor(targetBbox.minLat / this.spatialCellDeg);
     const maxGy = Math.floor(targetBbox.maxLat / this.spatialCellDeg);
 
-    // Clamp viewport cell span so a zoomed-out national view doesn't iterate all tiles
+    // Clamp viewport cell iteration efficiently without skipping populated sparse cells
     const spanCells = (maxGx - minGx + 1) * (maxGy - minGy + 1);
-    const step = spanCells > 100 ? Math.ceil(Math.sqrt(spanCells / 64)) : 1;
+    const cellKeysToVisit: string[] = [];
 
-    for (let gx = minGx; gx <= maxGx; gx += step) {
-      for (let gy = minGy; gy <= maxGy; gy += step) {
-        const cell = this.readSpatialCell(`${gx}:${gy}`);
-        if (!cell) continue;
-        for (let i = 0; i < cell.length; i++) {
-          const u = cell[i];
-          const n1 = this._getNodeSync(u);
-          if (
-            n1.lon < targetBbox.minLon ||
-            n1.lon > targetBbox.maxLon ||
-            n1.lat < targetBbox.minLat ||
-            n1.lat > targetBbox.maxLat
-          ) {
-            continue;
+    if (spanCells > 250) {
+      for (const key of Object.keys(this.spatialCells)) {
+        const sep = key.indexOf(':');
+        if (sep === -1) continue;
+        const gx = Number(key.slice(0, sep));
+        const gy = Number(key.slice(sep + 1));
+        if (gx >= minGx && gx <= maxGx && gy >= minGy && gy <= maxGy) {
+          cellKeysToVisit.push(key);
+        }
+      }
+    } else {
+      for (let gx = minGx; gx <= maxGx; gx += 1) {
+        for (let gy = minGy; gy <= maxGy; gy += 1) {
+          const key = `${gx}:${gy}`;
+          if (this.spatialCells[key]) {
+            cellKeysToVisit.push(key);
           }
+        }
+      }
+    }
 
-          const edges = this._getEdgesSync(u);
-          for (const e of edges) {
-            if (spanCells > 64 && e.highway === 'residential' && !e.ferry) continue;
-            const pairKey = e.from < e.to ? `${e.from}-${e.to}` : `${e.to}-${e.from}`;
-            if (seenPairs.has(pairKey)) continue;
-            seenPairs.add(pairKey);
+    const filterResidential = spanCells > 64 && limitEdges <= 3000;
 
-            const n2 = this._getNodeSync(e.to);
-            features.push({
-              type: 'Feature',
-              properties: {
-                name: e.name,
-                highway: e.highway,
-                maxspeed: e.maxSpeedKmh,
-                toll: e.toll,
-                ferry: e.ferry,
-              },
-              geometry: {
-                type: 'LineString',
-                coordinates: [
-                  [n1.lon, n1.lat],
-                  [n2.lon, n2.lat],
-                ],
-              },
-            });
-            if (features.length >= limitEdges) {
-              return { type: 'FeatureCollection', features };
-            }
+    for (const key of cellKeysToVisit) {
+      const cell = this.readSpatialCell(key);
+      if (!cell) continue;
+      for (let i = 0; i < cell.length; i++) {
+        const u = cell[i];
+        const n1 = this._getNodeSync(u);
+        if (
+          n1.lon < targetBbox.minLon ||
+          n1.lon > targetBbox.maxLon ||
+          n1.lat < targetBbox.minLat ||
+          n1.lat > targetBbox.maxLat
+        ) {
+          continue;
+        }
+
+        const edges = this._getEdgesSync(u);
+        for (const e of edges) {
+          if (filterResidential && e.highway === 'residential' && !e.ferry) continue;
+          const pairKey = e.from < e.to ? `${e.from}-${e.to}` : `${e.to}-${e.from}`;
+          if (seenPairs.has(pairKey)) continue;
+          seenPairs.add(pairKey);
+
+          const n2 = this._getNodeSync(e.to);
+          features.push({
+            type: 'Feature',
+            properties: {
+              name: e.name,
+              highway: e.highway,
+              maxspeed: e.maxSpeedKmh,
+              toll: e.toll,
+              ferry: e.ferry,
+            },
+            geometry: {
+              type: 'LineString',
+              coordinates: [
+                [n1.lon, n1.lat],
+                [n2.lon, n2.lat],
+              ],
+            },
+          });
+          if (features.length >= limitEdges) {
+            return { type: 'FeatureCollection', features };
           }
         }
       }

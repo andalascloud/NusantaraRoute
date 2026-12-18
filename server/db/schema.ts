@@ -230,6 +230,37 @@ export async function ensurePostgisSchema(pool: Pool): Promise<{
       );
     `);
 
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('admin', 'editor', 'viewer')),
+        password_hash TEXT NOT NULL,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        last_login_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS system_logs (
+        id TEXT PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        level TEXT NOT NULL CHECK (level IN ('info', 'warn', 'error')),
+        service TEXT NOT NULL,
+        message TEXT NOT NULL,
+        request_id TEXT,
+        method TEXT,
+        path TEXT,
+        status_code INTEGER,
+        duration_ms DOUBLE PRECISION,
+        actor TEXT,
+        meta JSONB NOT NULL DEFAULT '{}'::jsonb
+      );
+    `);
+
     await pool.query('CREATE INDEX IF NOT EXISTS road_nodes_osm_idx ON road_nodes (dataset_id, osm_id);');
     await pool.query('CREATE INDEX IF NOT EXISTS road_nodes_geom_gix ON road_nodes USING GIST (geom);');
     await pool.query('CREATE INDEX IF NOT EXISTS road_edges_source_idx ON road_edges (dataset_id, source);');
@@ -246,6 +277,10 @@ export async function ensurePostgisSchema(pool: Pool): Promise<{
     await pool.query('CREATE INDEX IF NOT EXISTS custom_streets_geom_gix ON custom_streets USING GIST (geom);');
     await pool.query('CREATE INDEX IF NOT EXISTS api_keys_hash_idx ON api_keys (key_hash);');
     await pool.query('CREATE INDEX IF NOT EXISTS api_request_stats_daily_date_idx ON api_request_stats_daily (stat_date);');
+    await pool.query('CREATE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username));');
+    await pool.query('CREATE INDEX IF NOT EXISTS system_logs_created_idx ON system_logs (created_at DESC);');
+    await pool.query('CREATE INDEX IF NOT EXISTS system_logs_level_idx ON system_logs (level, created_at DESC);');
+    await pool.query('CREATE INDEX IF NOT EXISTS system_logs_service_idx ON system_logs (service, created_at DESC);');
 
     schemaReady = true;
   }

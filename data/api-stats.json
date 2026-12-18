@@ -1,5 +1,5 @@
 {
-  "lastUpdatedAt": "2026-12-06T16:55:23.545Z",
+  "lastUpdatedAt": "2026-12-11T11:00:28.641Z",
   "endpoints": [
     {
       "endpointKey": "/api/v1/pois",
@@ -22,6 +22,74 @@
       "endpointKey": "/api/auth/status",
       "method": "GET",
       "category": "admin",
+      "totalCount": 4,
+      "status2xx": 4,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0,
+      "publicCount": 4,
+      "apiKeyCount": 0,
+      "adminCount": 0,
+      "totalDurationMs": 12.860000000000001,
+      "maxDurationMs": 6.64,
+      "lastStatus": 200,
+      "lastRequestAt": "2026-12-11T11:00:18.812Z"
+    },
+    {
+      "endpointKey": "/api/datasets",
+      "method": "GET",
+      "category": "datasets",
+      "totalCount": 2,
+      "status2xx": 1,
+      "status3xx": 0,
+      "status4xx": 1,
+      "status5xx": 0,
+      "publicCount": 1,
+      "apiKeyCount": 0,
+      "adminCount": 1,
+      "totalDurationMs": 16.57,
+      "maxDurationMs": 14.93,
+      "lastStatus": 200,
+      "lastRequestAt": "2026-12-11T11:00:19.158Z"
+    },
+    {
+      "endpointKey": "/api/auth/setup",
+      "method": "POST",
+      "category": "admin",
+      "totalCount": 1,
+      "status2xx": 1,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0,
+      "publicCount": 1,
+      "apiKeyCount": 0,
+      "adminCount": 0,
+      "totalDurationMs": 65.91,
+      "maxDurationMs": 65.91,
+      "lastStatus": 201,
+      "lastRequestAt": "2026-12-11T11:00:18.904Z"
+    },
+    {
+      "endpointKey": "/api/admin/users",
+      "method": "POST",
+      "category": "admin",
+      "totalCount": 2,
+      "status2xx": 2,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0,
+      "publicCount": 0,
+      "apiKeyCount": 0,
+      "adminCount": 2,
+      "totalDurationMs": 115.50999999999999,
+      "maxDurationMs": 63.75,
+      "lastStatus": 201,
+      "lastRequestAt": "2026-12-11T11:00:19.029Z"
+    },
+    {
+      "endpointKey": "/api/auth/login",
+      "method": "POST",
+      "category": "admin",
       "totalCount": 2,
       "status2xx": 2,
       "status3xx": 0,
@@ -30,10 +98,95 @@
       "publicCount": 2,
       "apiKeyCount": 0,
       "adminCount": 0,
-      "totalDurationMs": 5.66,
-      "maxDurationMs": 2.99,
+      "totalDurationMs": 100.59,
+      "maxDurationMs": 51.4,
       "lastStatus": 200,
-      "lastRequestAt": "2026-12-06T16:55:23.545Z"
+      "lastRequestAt": "2026-12-11T11:00:19.139Z"
+    },
+    {
+      "endpointKey": "/api/admin/users",
+      "method": "GET",
+      "category": "admin",
+      "totalCount": 2,
+      "status2xx": 0,
+      "status3xx": 0,
+      "status4xx": 2,
+      "status5xx": 0,
+      "publicCount": 0,
+      "apiKeyCount": 0,
+      "adminCount": 2,
+      "totalDurationMs": 1.71,
+      "maxDurationMs": 1.13,
+      "lastStatus": 403,
+      "lastRequestAt": "2026-12-11T11:00:19.170Z"
+    },
+    {
+      "endpointKey": "/api/v1/pois",
+      "method": "POST",
+      "category": "spatial_api",
+      "totalCount": 2,
+      "status2xx": 1,
+      "status3xx": 0,
+      "status4xx": 1,
+      "status5xx": 0,
+      "publicCount": 0,
+      "apiKeyCount": 0,
+      "adminCount": 2,
+      "totalDurationMs": 4.29,
+      "maxDurationMs": 2.48,
+      "lastStatus": 201,
+      "lastRequestAt": "2026-12-11T11:00:19.174Z"
+    },
+    {
+      "endpointKey": "/api/admin/users/{id}",
+      "method": "DELETE",
+      "category": "admin",
+      "totalCount": 1,
+      "status2xx": 0,
+      "status3xx": 0,
+      "status4xx": 1,
+      "status5xx": 0,
+      "publicCount": 0,
+      "apiKeyCount": 0,
+      "adminCount": 1,
+      "totalDurationMs": 1.72,
+      "maxDurationMs": 1.72,
+      "lastStatus": 400,
+      "lastRequestAt": "2026-12-11T11:00:19.177Z"
+    },
+    {
+      "endpointKey": "/tiles/style.json",
+      "method": "GET",
+      "category": "tiles",
+      "totalCount": 1,
+      "status2xx": 1,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0,
+      "publicCount": 1,
+      "apiKeyCount": 0,
+      "adminCount": 0,
+      "totalDurationMs": 0.89,
+      "maxDurationMs": 0.89,
+      "lastStatus": 200,
+      "lastRequestAt": "2026-12-11T11:00:19.180Z"
+    },
+    {
+      "endpointKey": "/tiles/{z}/{x}/{y}.pbf",
+      "method": "GET",
+      "category": "tiles",
+      "totalCount": 4,
+      "status2xx": 4,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0,
+      "publicCount": 4,
+      "apiKeyCount": 0,
+      "adminCount": 0,
+      "totalDurationMs": 7.2,
+      "maxDurationMs": 4.49,
+      "lastStatus": 200,
+      "lastRequestAt": "2026-12-11T11:00:28.641Z"
     }
   ],
   "daily": [
@@ -54,18 +207,69 @@
       "status4xx": 0,
       "status5xx": 0,
       "totalDurationMs": 5.66
+    },
+    {
+      "statDate": "2026-12-11",
+      "category": "admin",
+      "totalCount": 10,
+      "status2xx": 7,
+      "status4xx": 3,
+      "status5xx": 0,
+      "totalDurationMs": 292.64
+    },
+    {
+      "statDate": "2026-12-11",
+      "category": "datasets",
+      "totalCount": 2,
+      "status2xx": 1,
+      "status4xx": 1,
+      "status5xx": 0,
+      "totalDurationMs": 16.57
+    },
+    {
+      "statDate": "2026-12-11",
+      "category": "spatial_api",
+      "totalCount": 2,
+      "status2xx": 1,
+      "status4xx": 1,
+      "status5xx": 0,
+      "totalDurationMs": 4.29
+    },
+    {
+      "statDate": "2026-12-11",
+      "category": "tiles",
+      "totalCount": 5,
+      "status2xx": 5,
+      "status4xx": 0,
+      "status5xx": 0,
+      "totalDurationMs": 8.09
     }
   ],
   "statusCodes": [
     {
       "statusCode": 401,
-      "totalCount": 1,
-      "lastSeenAt": "2026-12-06T16:55:19.685Z"
+      "totalCount": 2,
+      "lastSeenAt": "2026-12-11T11:00:18.809Z"
     },
     {
       "statusCode": 200,
-      "totalCount": 2,
-      "lastSeenAt": "2026-12-06T16:55:23.545Z"
+      "totalCount": 12,
+      "lastSeenAt": "2026-12-11T11:00:28.641Z"
+    },
+    {
+      "statusCode": 201,
+      "totalCount": 4,
+      "lastSeenAt": "2026-12-11T11:00:19.174Z"
+    },
+    {
+      "statusCode": 403,
+      "totalCount": 3,
+      "lastSeenAt": "2026-12-11T11:00:19.170Z"
+    },
+    {
+      "statusCode": 400,
+      "totalCount": 1,
+      "lastSeenAt": "2026-12-11T11:00:19.177Z"
     }
   ]
 }
