@@ -22,7 +22,9 @@ interface DatasetManagerViewProps {
   activeDataset: OsmDatasetMetadata | null;
   localFiles: LocalPbfFileInfo[];
   pbfDirectory: string;
-  initialCompileStatus: CompileJobStatus | null;
+  compileStatus: CompileJobStatus | null;
+  onCompileStatusChange: (status: CompileJobStatus | null) => void;
+  onRefreshCompileStatus: () => Promise<void>;
   storageStatus: StorageStatus | null;
   authToken: string;
   userRole: UserRole;
@@ -37,12 +39,31 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function getPhaseLabel(phase: CompileJobStatus['phase']): string {
+  switch (phase) {
+    case 'pass1_ways':
+      return 'Pass 1/3 · Penyaringan Way & Feri';
+    case 'pass2_nodes':
+      return 'Pass 2/3 · Indeks Node & POI';
+    case 'pass3_csr':
+      return 'Pass 3/3 · Topologi & Edge Graf';
+    case 'ready':
+      return 'Selesai';
+    case 'failed':
+      return 'Gagal';
+    default:
+      return 'Siap';
+  }
+}
+
 export function DatasetManagerView({
   datasets,
   activeDataset,
   localFiles,
   pbfDirectory,
-  initialCompileStatus,
+  compileStatus,
+  onCompileStatusChange,
+  onRefreshCompileStatus,
   storageStatus,
   authToken,
   userRole,
@@ -56,21 +77,11 @@ export function DatasetManagerView({
   const [scanning, setScanning] = useState(false);
   const [downloadingKind, setDownloadingKind] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [compileStatus, setCompileStatus] = useState<CompileJobStatus | null>(
-    initialCompileStatus,
-  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const isAdmin = userRole === 'admin';
   const isPostgres = storageStatus?.storageMode === 'postgres-pgrouting';
-
-  useEffect(() => {
-    setCompileStatus(initialCompileStatus);
-    if (initialCompileStatus?.phase === 'failed') {
-      setErrorMsg(initialCompileStatus.error || initialCompileStatus.message);
-    }
-  }, [initialCompileStatus]);
 
   const isCompiling =
     isAdmin &&
@@ -78,42 +89,13 @@ export function DatasetManagerView({
       compileStatus?.phase === 'pass2_nodes' ||
       compileStatus?.phase === 'pass3_csr');
 
-  // Poll compilation progress every 1s while active (Admin only)
   useEffect(() => {
-    if (!isCompiling) return;
-    const timer = setInterval(async () => {
-      try {
-        const res = await fetch('/api/datasets/compile-status', {
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-        if (res.status === 401) {
-          await onAuthExpired();
-          return;
-        }
-        const json = await res.json();
-        const st = json.status as CompileJobStatus;
-        if (st.phase === 'idle') {
-          const msg =
-            'Proses kompilasi terhenti karena server ter-restart atau kehabisan memori. Periksa log server/Docker dan coba lagi.';
-          setCompileStatus((prev) =>
-            prev ? { ...prev, phase: 'failed', error: msg, message: msg } : null,
-          );
-          setErrorMsg(msg);
-          return;
-        }
-        setCompileStatus(st);
-        if (st.phase === 'ready') {
-          setSuccessMsg(st.message);
-          await onDatasetsUpdated();
-        } else if (st.phase === 'failed') {
-          setErrorMsg(st.error || st.message);
-        }
-      } catch {
-        // ignore transient poll error
-      }
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [isCompiling, authToken, onAuthExpired, onDatasetsUpdated]);
+    if (compileStatus?.phase === 'failed') {
+      setErrorMsg(compileStatus.error || compileStatus.message);
+    } else if (compileStatus?.phase === 'ready' && isAdmin) {
+      setSuccessMsg(compileStatus.message);
+    }
+  }, [compileStatus?.phase, compileStatus?.error, compileStatus?.message, isAdmin]);
 
   const handleDownloadSample = async (kind: 'interisland' | 'jakarta', filename: string) => {
     setDownloadingKind(kind);
@@ -177,7 +159,7 @@ export function DatasetManagerView({
       }
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal memulai kompilasi.');
-      setCompileStatus(json.status);
+      onCompileStatusChange(json.status);
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
@@ -185,7 +167,7 @@ export function DatasetManagerView({
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) return;
+    if (!isAdmin || isCompiling) return;
     if (!selectedFile) {
       setErrorMsg('Pilih file .osm.pbf terlebih dahulu sebelum mengunggah.');
       return;
@@ -194,6 +176,10 @@ export function DatasetManagerView({
     setUploading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    const syncTimer = window.setTimeout(() => {
+      void onRefreshCompileStatus();
+    }, 450);
 
     try {
       const formData = new FormData();
@@ -220,10 +206,12 @@ export function DatasetManagerView({
       setCustomName('');
       if (fileInputRef.current) fileInputRef.current.value = '';
       setSuccessMsg(`Dataset "${json.dataset.name}" berhasil dikompilasi dan diaktifkan.`);
-      await onDatasetsUpdated();
+      await Promise.all([onRefreshCompileStatus(), onDatasetsUpdated()]);
     } catch (err) {
       setErrorMsg((err as Error).message);
+      await onRefreshCompileStatus();
     } finally {
+      window.clearTimeout(syncTimer);
       setUploading(false);
     }
   };
@@ -429,17 +417,30 @@ export function DatasetManagerView({
 
         {isAdmin && compileStatus && compileStatus.phase !== 'idle' && (
           <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2.5">
-                <Cpu className="w-4 h-4 text-blue-600" />
-                <span className="text-sm font-semibold text-slate-900">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Cpu className={`w-4 h-4 shrink-0 ${isCompiling ? 'text-blue-600 animate-pulse' : 'text-slate-600'}`} />
+                <span className="text-sm font-semibold text-slate-900 truncate">
                   Kompilasi {isPostgres ? 'PostGIS + pgRouting' : 'Indeks Disk'}:{' '}
                   {compileStatus.filename}
                 </span>
               </div>
-              <span className="font-mono text-xs tabular-nums font-semibold text-blue-700">
-                {compileStatus.progressPercent}%
-              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="text-xs font-medium text-slate-600">
+                  {getPhaseLabel(compileStatus.phase)}
+                </span>
+                <span
+                  className={`font-mono text-xs tabular-nums font-semibold ${
+                    compileStatus.phase === 'failed'
+                      ? 'text-red-700'
+                      : compileStatus.phase === 'ready'
+                        ? 'text-emerald-700'
+                        : 'text-blue-700'
+                  }`}
+                >
+                  {compileStatus.progressPercent}%
+                </span>
+              </div>
             </div>
             <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
               <div
@@ -510,37 +511,45 @@ export function DatasetManagerView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {localFiles.map((lf) => (
-                      <tr key={lf.filename} className="hover:bg-slate-50">
-                        <td className="py-3 px-6 font-mono text-xs text-slate-900">
-                          {lf.filename}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
-                          {formatBytes(lf.fileSizeBytes)}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-600">
-                          {lf.isActive
-                            ? 'Tersimpan · Aktif digunakan'
-                            : lf.isIndexed
-                              ? 'Sudah dikompilasi · Siap diaktifkan'
-                              : 'Belum dikompilasi'}
-                        </td>
-                        <td className="py-3 px-6 text-right">
-                          <button
-                            type="button"
-                            disabled={isCompiling}
-                            onClick={() => handleCompileLocal(lf.filename)}
-                            className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                          >
-                            {lf.isIndexed
-                              ? 'Kompilasi Ulang'
-                              : isPostgres
-                                ? 'Kompilasi ke PostGIS'
-                                : 'Kompilasi Indeks Disk'}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {localFiles.map((lf) => {
+                      const isThisFileCompiling =
+                        isCompiling && compileStatus?.filename === lf.filename;
+                      return (
+                        <tr key={lf.filename} className="hover:bg-slate-50">
+                          <td className="py-3 px-6 font-mono text-xs text-slate-900">
+                            {lf.filename}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono text-xs tabular-nums text-slate-700">
+                            {formatBytes(lf.fileSizeBytes)}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-600">
+                            {isThisFileCompiling
+                              ? `Sedang mengompilasi (${compileStatus.progressPercent}%)`
+                              : lf.isActive
+                                ? 'Tersimpan · Aktif digunakan'
+                                : lf.isIndexed
+                                  ? 'Sudah dikompilasi · Siap diaktifkan'
+                                  : 'Belum dikompilasi'}
+                          </td>
+                          <td className="py-3 px-6 text-right">
+                            <button
+                              type="button"
+                              disabled={isCompiling}
+                              onClick={() => handleCompileLocal(lf.filename)}
+                              className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                            >
+                              {isThisFileCompiling
+                                ? 'Sedang Mengompilasi...'
+                                : lf.isIndexed
+                                  ? 'Kompilasi Ulang'
+                                  : isPostgres
+                                    ? 'Kompilasi ke PostGIS'
+                                    : 'Kompilasi Indeks Disk'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -586,11 +595,13 @@ export function DatasetManagerView({
                 <div className="md:col-span-3">
                   <button
                     type="submit"
-                    disabled={uploading}
+                    disabled={uploading || isCompiling}
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <Upload className="w-4 h-4" />
-                    <span>{uploading ? 'Mengompilasi...' : 'Unggah & Kompilasi'}</span>
+                    <span>
+                      {uploading || isCompiling ? 'Mengompilasi...' : 'Unggah & Kompilasi'}
+                    </span>
                   </button>
                 </div>
               </form>

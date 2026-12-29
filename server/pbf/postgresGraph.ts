@@ -87,9 +87,10 @@ function aStarFactor(
   if (preference === 'shortest') return 109000;
   switch (profile) {
     case 'foot-walking':
-      return 65000;
+      // Ferry edges can reach 30 km/h (8.33 m/s), so keep factor admissible across islands
+      return 12500;
     case 'cycling-regular':
-      return 16000;
+      return 12500;
     case 'driving-hgv':
       return 5800;
     case 'driving-car':
@@ -123,7 +124,7 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
   }
 
   private cacheNode(node: GraphNode): void {
-    if (this.nodeCache.size >= 50000) {
+    if (this.nodeCache.size >= 100000) {
       const firstKey = this.nodeCache.keys().next().value;
       if (firstKey !== undefined) this.nodeCache.delete(firstKey);
     }
@@ -212,35 +213,52 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
     if (this.nodeCount === 0 || !Number.isFinite(lon) || !Number.isFinite(lat)) return null;
 
     const perm = profileSqlPredicate(profile, []);
-    // Search within ~0.25 deg box first via GIST KNN, then widen to ~0.5 deg if needed
-    const res = await this.pool.query<{
-      node_idx: string;
-      lon: number;
-      lat: number;
-      dist_m: number;
-    }>(
-      `
-      SELECT
-        rn.node_idx::text AS node_idx,
-        rn.lon,
-        rn.lat,
-        ST_DistanceSphere(rn.geom, ST_SetSRID(ST_MakePoint($2, $3), 4326)) AS dist_m
-      FROM road_nodes rn
-      WHERE rn.dataset_id = $1
-        AND rn.geom && ST_Expand(ST_SetSRID(ST_MakePoint($2, $3), 4326), 0.3)
-        AND EXISTS (
-          SELECT 1 FROM road_edges re
-          WHERE re.dataset_id = $1
-            AND re.source = rn.node_idx
-            AND ${perm}
-        )
-      ORDER BY rn.geom <-> ST_SetSRID(ST_MakePoint($2, $3), 4326)
-      LIMIT 1
-      `,
-      [this.safeDatasetId, lon, lat],
-    );
+    const client = await this.pool.connect();
+    let row: { node_idx: string; lon: number; lat: number; dist_m: number } | undefined;
+    try {
+      const radii = [0.005, 0.03, 0.25];
+      for (const radiusDeg of radii) {
+        await client.query('BEGIN');
+        await client.query('SET LOCAL statement_timeout = 8000');
+        const res = await client.query<{
+          node_idx: string;
+          lon: number;
+          lat: number;
+          dist_m: number;
+        }>(
+          `
+          SELECT
+            rn.node_idx::text AS node_idx,
+            rn.lon,
+            rn.lat,
+            ST_DistanceSphere(rn.geom, ST_SetSRID(ST_MakePoint($2, $3), 4326)) AS dist_m
+          FROM road_nodes rn
+          WHERE rn.dataset_id = $1
+            AND rn.geom && ST_Expand(ST_SetSRID(ST_MakePoint($2, $3), 4326), $4)
+            AND EXISTS (
+              SELECT 1 FROM road_edges re
+              WHERE re.dataset_id = $1
+                AND re.source = rn.node_idx
+                AND ${perm}
+            )
+          ORDER BY rn.geom <-> ST_SetSRID(ST_MakePoint($2, $3), 4326)
+          LIMIT 1
+          `,
+          [this.safeDatasetId, lon, lat, radiusDeg],
+        );
+        await client.query('COMMIT');
+        if (res.rows[0]) {
+          row = res.rows[0];
+          break;
+        }
+      }
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
 
-    const row = res.rows[0];
     if (!row || row.dist_m > maxDistanceMeters) return null;
 
     const nodeIndex = Number(row.node_idx);
@@ -260,10 +278,178 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
     startIdx: number,
     endIdx: number,
     factor: number,
-  ): Promise<GraphEdge[] | null> {
-    const res = await this.pool.query<{
-      edge: string;
-      node: string;
+    timeoutMs: number,
+  ): Promise<{ edges: GraphEdge[] | null; timedOut: boolean }> {
+    const safeTimeoutMs = Math.max(1000, Math.min(60000, Math.trunc(timeoutMs)));
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SET LOCAL statement_timeout = ${safeTimeoutMs}`);
+      const res = await client.query<{
+        edge: string;
+        node: string;
+        osm_way_id: string | null;
+        source: string;
+        target: string;
+        distance_m: number;
+        speed_kmh: number;
+        name: string;
+        highway: string;
+        allow_car: boolean;
+        allow_hgv: boolean;
+        allow_bike: boolean;
+        allow_foot: boolean;
+        is_toll: boolean;
+        is_ferry: boolean;
+        is_motorway: boolean;
+        is_roundabout: boolean;
+        x1: number;
+        y1: number;
+        x2: number;
+        y2: number;
+      }>(
+        `
+        SELECT
+          p.edge::text AS edge,
+          p.node::text AS node,
+          e.osm_way_id::text AS osm_way_id,
+          e.source::text AS source,
+          e.target::text AS target,
+          e.distance_m,
+          e.speed_kmh,
+          e.name,
+          e.highway,
+          e.allow_car,
+          e.allow_hgv,
+          e.allow_bike,
+          e.allow_foot,
+          e.is_toll,
+          e.is_ferry,
+          e.is_motorway,
+          e.is_roundabout,
+          ST_X(ST_StartPoint(e.geom)) AS x1,
+          ST_Y(ST_StartPoint(e.geom)) AS y1,
+          ST_X(ST_EndPoint(e.geom)) AS x2,
+          ST_Y(ST_EndPoint(e.geom)) AS y2
+        FROM pgr_aStar(
+          $1,
+          $2::bigint,
+          $3::bigint,
+          directed := TRUE,
+          heuristic := 4,
+          factor := $4::double precision
+        ) p
+        JOIN road_edges e ON e.dataset_id = $5 AND e.id = p.edge
+        WHERE p.edge > 0
+        ORDER BY p.seq
+        `,
+        [edgesSql, String(startIdx), String(endIdx), factor, this.safeDatasetId],
+      );
+      await client.query('COMMIT');
+
+      if (res.rows.length === 0) return { edges: null, timedOut: false };
+
+      const edges = this.mapPathRows(res.rows);
+      return { edges, timedOut: false };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      const pgCode = (err as { code?: string }).code;
+      if (pgCode === '57014') {
+        return { edges: null, timedOut: true };
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async runPgrDijkstraQuery(
+    edgesSql: string,
+    startIdx: number,
+    endIdx: number,
+    timeoutMs: number,
+  ): Promise<{ edges: GraphEdge[] | null; timedOut: boolean }> {
+    const safeTimeoutMs = Math.max(1000, Math.min(60000, Math.trunc(timeoutMs)));
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SET LOCAL statement_timeout = ${safeTimeoutMs}`);
+      const res = await client.query<{
+        edge: string;
+        node: string;
+        osm_way_id: string | null;
+        source: string;
+        target: string;
+        distance_m: number;
+        speed_kmh: number;
+        name: string;
+        highway: string;
+        allow_car: boolean;
+        allow_hgv: boolean;
+        allow_bike: boolean;
+        allow_foot: boolean;
+        is_toll: boolean;
+        is_ferry: boolean;
+        is_motorway: boolean;
+        is_roundabout: boolean;
+        x1: number;
+        y1: number;
+        x2: number;
+        y2: number;
+      }>(
+        `
+        SELECT
+          p.edge::text AS edge,
+          p.node::text AS node,
+          e.osm_way_id::text AS osm_way_id,
+          e.source::text AS source,
+          e.target::text AS target,
+          e.distance_m,
+          e.speed_kmh,
+          e.name,
+          e.highway,
+          e.allow_car,
+          e.allow_hgv,
+          e.allow_bike,
+          e.allow_foot,
+          e.is_toll,
+          e.is_ferry,
+          e.is_motorway,
+          e.is_roundabout,
+          ST_X(ST_StartPoint(e.geom)) AS x1,
+          ST_Y(ST_StartPoint(e.geom)) AS y1,
+          ST_X(ST_EndPoint(e.geom)) AS x2,
+          ST_Y(ST_EndPoint(e.geom)) AS y2
+        FROM pgr_dijkstra(
+          $1,
+          $2::bigint,
+          $3::bigint,
+          directed := TRUE
+        ) p
+        JOIN road_edges e ON e.dataset_id = $4 AND e.id = p.edge
+        WHERE p.edge > 0
+        ORDER BY p.seq
+        `,
+        [edgesSql, String(startIdx), String(endIdx), this.safeDatasetId],
+      );
+      await client.query('COMMIT');
+
+      if (res.rows.length === 0) return { edges: null, timedOut: false };
+      return { edges: this.mapPathRows(res.rows), timedOut: false };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      const pgCode = (err as { code?: string }).code;
+      if (pgCode === '57014') {
+        return { edges: null, timedOut: true };
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private mapPathRows(
+    rows: Array<{
       osm_way_id: string | null;
       source: string;
       target: string;
@@ -283,50 +469,11 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
       y1: number;
       x2: number;
       y2: number;
-    }>(
-      `
-      SELECT
-        p.edge::text AS edge,
-        p.node::text AS node,
-        e.osm_way_id::text AS osm_way_id,
-        e.source::text AS source,
-        e.target::text AS target,
-        e.distance_m,
-        e.speed_kmh,
-        e.name,
-        e.highway,
-        e.allow_car,
-        e.allow_hgv,
-        e.allow_bike,
-        e.allow_foot,
-        e.is_toll,
-        e.is_ferry,
-        e.is_motorway,
-        e.is_roundabout,
-        ST_X(ST_StartPoint(e.geom)) AS x1,
-        ST_Y(ST_StartPoint(e.geom)) AS y1,
-        ST_X(ST_EndPoint(e.geom)) AS x2,
-        ST_Y(ST_EndPoint(e.geom)) AS y2
-      FROM pgr_aStar(
-        $1,
-        $2::bigint,
-        $3::bigint,
-        directed := TRUE,
-        heuristic := 2,
-        factor := $4::double precision
-      ) p
-      JOIN road_edges e ON e.dataset_id = $5 AND e.id = p.edge
-      WHERE p.edge > 0
-      ORDER BY p.seq
-      `,
-      [edgesSql, String(startIdx), String(endIdx), factor, this.safeDatasetId],
-    );
-
-    if (res.rows.length === 0) return null;
-
-    const edges: GraphEdge[] = new Array(res.rows.length);
-    for (let i = 0; i < res.rows.length; i++) {
-      const r = res.rows[i];
+    }>,
+  ): GraphEdge[] {
+    const edges: GraphEdge[] = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
       const from = Number(r.source);
       const to = Number(r.target);
       const wayId = r.osm_way_id ? Number(r.osm_way_id) : undefined;
@@ -350,9 +497,62 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
         allowHgv: r.allow_hgv,
         allowBike: r.allow_bike,
         allowFoot: r.allow_foot,
+        fromLon: r.x1,
+        fromLat: r.y1,
+        toLon: r.x2,
+        toLat: r.y2,
       };
     }
     return edges;
+  }
+
+  private buildCorridorUnionSql(
+    permSql: string,
+    costExpr: string,
+    corridorEnv: string,
+    startEnv: string,
+    endEnv: string,
+    highwayListSql: string,
+    includeCoords = true,
+  ): string {
+    const coordCols = includeCoords
+      ? `,
+        ST_X(ST_StartPoint(e.geom)) AS x1,
+        ST_Y(ST_StartPoint(e.geom)) AS y1,
+        ST_X(ST_EndPoint(e.geom)) AS x2,
+        ST_Y(ST_EndPoint(e.geom)) AS y2`
+      : '';
+    return `
+      WITH candidate_ids AS (
+        SELECT id
+        FROM road_edges
+        WHERE dataset_id = '${this.safeDatasetId}'
+          AND ${permSql}
+          AND geom && ${corridorEnv}
+          AND (is_ferry = TRUE OR highway IN (${highwayListSql}))
+        UNION
+        SELECT id
+        FROM road_edges
+        WHERE dataset_id = '${this.safeDatasetId}'
+          AND ${permSql}
+          AND geom && ${startEnv}
+        UNION
+        SELECT id
+        FROM road_edges
+        WHERE dataset_id = '${this.safeDatasetId}'
+          AND ${permSql}
+          AND geom && ${endEnv}
+      )
+      SELECT
+        e.id,
+        e.source,
+        e.target,
+        (${costExpr})::double precision AS cost,
+        -1.0::double precision AS reverse_cost${coordCols}
+      FROM road_edges e
+      JOIN candidate_ids c ON c.id = e.id
+      WHERE e.dataset_id = '${this.safeDatasetId}'
+    `;
   }
 
   async findShortestPathNative(
@@ -367,6 +567,7 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
     const nStart = await this.getNode(startIdx);
     const nEnd = await this.getNode(endIdx);
     const straightDistM = haversineMeters(nStart.lon, nStart.lat, nEnd.lon, nEnd.lat);
+    const spanDeg = Math.max(0.004, straightDistM / 111320);
 
     const permSql = profileSqlPredicate(profile, avoidFeatures);
     const costExpr = weightSqlExpr(profile, preference);
@@ -393,9 +594,13 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
         AND ${permSql}
     `;
 
-    // Hierarchical arterial + ferry corridor for long inter-city & inter-island routes (> 30 km)
-    if (straightDistM > 30000 && !avoidFeatures.includes('highways')) {
-      const corridorPad = Math.min(8, Math.max(1.5, (straightDistM / 111320) * 0.4));
+    let sawTimeout = false;
+    const useRegionalDijkstra = straightDistM <= 80000;
+
+    // Tier 1: Tight primary/secondary arterial + ferry backbone for regional & long routes (> 20 km)
+    if (straightDistM > 20000 && !avoidFeatures.includes('highways')) {
+      const corridorPad = Math.max(0.18, Math.min(3.5, spanDeg * 0.35));
+      const localPad = straightDistM <= 60000 ? 0.035 : 0.06;
       const corridorEnv = envelopeLiteral(
         Math.max(-180, minLon - corridorPad),
         Math.max(-85, minLat - corridorPad),
@@ -403,49 +608,142 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
         Math.min(85, maxLat + corridorPad),
       );
       const startEnv = envelopeLiteral(
-        nStart.lon - 0.25,
-        nStart.lat - 0.25,
-        nStart.lon + 0.25,
-        nStart.lat + 0.25,
+        nStart.lon - localPad,
+        nStart.lat - localPad,
+        nStart.lon + localPad,
+        nStart.lat + localPad,
       );
       const endEnv = envelopeLiteral(
-        nEnd.lon - 0.25,
-        nEnd.lat - 0.25,
-        nEnd.lon + 0.25,
-        nEnd.lat + 0.25,
+        nEnd.lon - localPad,
+        nEnd.lat - localPad,
+        nEnd.lon + localPad,
+        nEnd.lat + localPad,
       );
 
-      const arterialSql = `
-        ${baseSelect}
-        AND geom && ${corridorEnv}
-        AND (
-          is_ferry = TRUE
-          OR highway IN ('motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link')
-          OR geom && ${startEnv}
-          OR geom && ${endEnv}
-        )
-      `;
+      const primarySql = this.buildCorridorUnionSql(
+        permSql,
+        costExpr,
+        corridorEnv,
+        startEnv,
+        endEnv,
+        `'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link'`,
+        !useRegionalDijkstra,
+      );
 
-      const fastPath = await this.runPgrAStarQuery(arterialSql, startIdx, endIdx, factor);
-      if (fastPath) return fastPath;
+      const tier1 = useRegionalDijkstra
+        ? await this.runPgrDijkstraQuery(primarySql, startIdx, endIdx, 12000)
+        : await this.runPgrAStarQuery(primarySql, startIdx, endIdx, factor, 15000);
+      if (tier1.edges) return tier1.edges;
+      if (tier1.timedOut) sawTimeout = true;
     }
 
-    // Full-detail corridor query with generous padding
-    const detailPad = Math.max(0.35, Math.min(6, (straightDistM / 111320) * 0.5));
-    const detailEnv = envelopeLiteral(
-      Math.max(-180, minLon - detailPad),
-      Math.max(-85, minLat - detailPad),
-      Math.min(180, maxLon + detailPad),
-      Math.min(85, maxLat + detailPad),
-    );
+    // Tier 2: Expanded arterial + tertiary + ferry corridor (> 20 km)
+    if (straightDistM > 20000 && !avoidFeatures.includes('highways')) {
+      const corridorPad = Math.max(0.35, Math.min(5.0, spanDeg * 0.45));
+      const localPad = straightDistM <= 60000 ? 0.09 : 0.14;
+      const corridorEnv = envelopeLiteral(
+        Math.max(-180, minLon - corridorPad),
+        Math.max(-85, minLat - corridorPad),
+        Math.min(180, maxLon + corridorPad),
+        Math.min(85, maxLat + corridorPad),
+      );
+      const startEnv = envelopeLiteral(
+        nStart.lon - localPad,
+        nStart.lat - localPad,
+        nStart.lon + localPad,
+        nStart.lat + localPad,
+      );
+      const endEnv = envelopeLiteral(
+        nEnd.lon - localPad,
+        nEnd.lat - localPad,
+        nEnd.lon + localPad,
+        nEnd.lat + localPad,
+      );
 
-    const corridorFullSql = `${baseSelect} AND geom && ${detailEnv}`;
-    const fullPath = await this.runPgrAStarQuery(corridorFullSql, startIdx, endIdx, factor);
-    if (fullPath) return fullPath;
+      const arterialSql = this.buildCorridorUnionSql(
+        permSql,
+        costExpr,
+        corridorEnv,
+        startEnv,
+        endEnv,
+        `'motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link'`,
+        !useRegionalDijkstra,
+      );
 
-    // Final dataset-wide fallback (e.g. winding inter-island ferry routes looping outside bounding corridor)
-    if (this.edgeCount <= 2_500_000) {
-      return this.runPgrAStarQuery(baseSelect, startIdx, endIdx, factor);
+      const tier2 = useRegionalDijkstra
+        ? await this.runPgrDijkstraQuery(arterialSql, startIdx, endIdx, 20000)
+        : await this.runPgrAStarQuery(arterialSql, startIdx, endIdx, factor, 25000);
+      if (tier2.edges) return tier2.edges;
+      if (tier2.timedOut) sawTimeout = true;
+    }
+
+    // Tier 3: Progressive full-detail corridor boxes; use coordinate-free pgr_dijkstra for short routes
+    // so PostGIS skips 4x ST_StartPoint/ST_EndPoint calls per scanned edge.
+    if (straightDistM <= 150000 || !sawTimeout) {
+      const spanDeg = Math.max(0.004, straightDistM / 111320);
+      const useDijkstra = straightDistM <= 15000;
+      const pads = useDijkstra
+        ? [
+            Math.max(0.008, Math.min(0.04, spanDeg * 0.45)),
+            Math.max(0.03, Math.min(0.12, spanDeg * 1.1)),
+            Math.max(0.12, Math.min(0.35, spanDeg * 2.2)),
+          ]
+        : [Math.max(0.08, Math.min(2.5, spanDeg * 0.35))];
+
+      for (let i = 0; i < pads.length; i++) {
+        const detailPad = pads[i];
+        const detailEnv = envelopeLiteral(
+          Math.max(-180, minLon - detailPad),
+          Math.max(-85, minLat - detailPad),
+          Math.min(180, maxLon + detailPad),
+          Math.min(85, maxLat + detailPad),
+        );
+
+        const timeoutMs = i === 0 && useDijkstra ? 10000 : 25000;
+        const tier3 = useDijkstra
+          ? await this.runPgrDijkstraQuery(
+              `
+              SELECT
+                id,
+                source,
+                target,
+                (${costExpr})::double precision AS cost,
+                -1.0::double precision AS reverse_cost
+              FROM road_edges
+              WHERE dataset_id = '${this.safeDatasetId}'
+                AND ${permSql}
+                AND geom && ${detailEnv}
+              `,
+              startIdx,
+              endIdx,
+              timeoutMs,
+            )
+          : await this.runPgrAStarQuery(
+              `${baseSelect} AND geom && ${detailEnv}`,
+              startIdx,
+              endIdx,
+              factor,
+              timeoutMs,
+            );
+        if (tier3.edges) return tier3.edges;
+        if (tier3.timedOut) {
+          sawTimeout = true;
+          break;
+        }
+      }
+    }
+
+    // Tier 4: Dataset-wide fallback only for smaller graphs to avoid scanning millions of rows
+    if (this.edgeCount <= 400_000) {
+      const tier4 = await this.runPgrAStarQuery(baseSelect, startIdx, endIdx, factor, 25000);
+      if (tier4.edges) return tier4.edges;
+      if (tier4.timedOut) sawTimeout = true;
+    }
+
+    if (sawTimeout) {
+      throw new Error(
+        `Pencarian rute (${Math.round(straightDistM / 1000)} km) melewati batas waktu pgRouting. Pastikan indeks spasial PostGIS telah diperbarui dan coba rute yang lebih dekat atau gunakan profil kendaraan lain.`,
+      );
     }
 
     return null;
@@ -488,7 +786,13 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
 
     const permSql = profileSqlPredicate(profile, []);
     const durExpr = durationSqlExpr(profile);
-    const env = envelopeLiteral(minLon - 0.35, minLat - 0.35, maxLon + 0.35, maxLat + 0.35);
+    const matrixPad = Math.max(0.025, Math.min(0.35, (maxSpanM / 111320) * 0.6));
+    const env = envelopeLiteral(
+      minLon - matrixPad,
+      minLat - matrixPad,
+      maxLon + matrixPad,
+      maxLat + matrixPad,
+    );
 
     const durEdgesSql = `
       SELECT id, source, target, (${durExpr})::double precision AS cost, -1.0::double precision AS reverse_cost
@@ -569,7 +873,7 @@ export class PostgresRoutingGraph implements RoutingGraphStore {
 
     const maxRange = Math.max(...ranges);
     const maxDistM = rangeType === 'distance' ? maxRange : maxRange * 28;
-    const padDeg = Math.min(2.0, Math.max(0.18, (maxDistM / 111320) * 1.4));
+    const padDeg = Math.min(2.0, Math.max(0.02, (maxDistM / 111320) * 1.4));
     const env = envelopeLiteral(
       centerNode.lon - padDeg,
       centerNode.lat - padDeg,

@@ -77,7 +77,24 @@ export default function App() {
         setStorageStatus(data.storage ?? null);
         setLocalFiles(data.localFiles ?? []);
         setPbfDirectory(data.pbfDirectory ?? 'data/pbf');
-        setCompileStatus(data.compileStatus ?? null);
+        setCompileStatus((prev) => {
+          const next = (data.compileStatus ?? null) as CompileJobStatus | null;
+          if (!next) return prev;
+          if (
+            prev &&
+            next.jobId === prev.jobId &&
+            (prev.phase === 'pass1_ways' ||
+              prev.phase === 'pass2_nodes' ||
+              prev.phase === 'pass3_csr') &&
+            (next.phase === 'pass1_ways' ||
+              next.phase === 'pass2_nodes' ||
+              next.phase === 'pass3_csr') &&
+            next.progressPercent < prev.progressPercent
+          ) {
+            return prev;
+          }
+          return next;
+        });
         setLoadError(null);
       } catch (err) {
         setLoadError((err as Error).message);
@@ -118,6 +135,7 @@ export default function App() {
     setAuthUser(null);
     setDatasets([]);
     setActiveDataset(null);
+    setCompileStatus(null);
     setLoadError(null);
     try {
       if (tokenToRevoke) {
@@ -130,6 +148,72 @@ export default function App() {
       await fetchAuthStatus(null);
     }
   }, [authToken, fetchAuthStatus]);
+
+  const refreshCompileStatus = useCallback(async () => {
+    if (!authToken || authUser?.role !== 'admin') return;
+    try {
+      const res = await fetch('/api/datasets/compile-status', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.status === 401) {
+        await handleLogout();
+        return;
+      }
+      if (!res.ok) return;
+      const json = await res.json();
+      const st = json.status as CompileJobStatus;
+      setCompileStatus(st);
+    } catch {
+      // ignore transient status fetch error
+    }
+  }, [authToken, authUser?.role, handleLogout]);
+
+  const isCompiling =
+    authUser?.role === 'admin' &&
+    (compileStatus?.phase === 'pass1_ways' ||
+      compileStatus?.phase === 'pass2_nodes' ||
+      compileStatus?.phase === 'pass3_csr');
+
+  // Keep polling compilation progress across all tabs while active
+  useEffect(() => {
+    if (!isCompiling || !authToken || authUser?.role !== 'admin') return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch('/api/datasets/compile-status', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (res.status === 401) {
+          await handleLogout();
+          return;
+        }
+        if (!res.ok) return;
+        const json = await res.json();
+        const st = json.status as CompileJobStatus;
+        if (st.phase === 'idle') {
+          const msg =
+            'Proses kompilasi terhenti karena server ter-restart atau kehabisan memori. Periksa log server/Docker dan coba lagi.';
+          setCompileStatus((prev) =>
+            prev ? { ...prev, phase: 'failed', error: msg, message: msg } : null,
+          );
+          return;
+        }
+        setCompileStatus(st);
+        if (st.phase === 'ready') {
+          await fetchDatasets(authToken);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isCompiling, authToken, authUser?.role, handleLogout, fetchDatasets]);
+
+  // Sync latest compile status whenever user returns to the Dataset PBF tab
+  useEffect(() => {
+    if (activeTab === 'datasets' && authToken && authUser?.role === 'admin') {
+      void refreshCompileStatus();
+    }
+  }, [activeTab, authToken, authUser?.role, refreshCompileStatus]);
 
   const handleTryServiceFromDocs = (service: ConsoleService) => {
     setActiveService(service);
@@ -206,7 +290,9 @@ export default function App() {
           activeDataset={activeDataset}
           localFiles={localFiles}
           pbfDirectory={pbfDirectory}
-          initialCompileStatus={compileStatus}
+          compileStatus={compileStatus}
+          onCompileStatusChange={setCompileStatus}
+          onRefreshCompileStatus={refreshCompileStatus}
           storageStatus={storageStatus}
           authToken={authToken}
           userRole={authUser.role}

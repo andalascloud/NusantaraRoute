@@ -707,11 +707,23 @@ class DatasetManager {
     };
   }
 
+  private isCompileActive(): boolean {
+    return (
+      this.compileStatus.phase === 'pass1_ways' ||
+      this.compileStatus.phase === 'pass2_nodes' ||
+      this.compileStatus.phase === 'pass3_csr'
+    );
+  }
+
   async uploadAndActivate(
     tempPath: string,
     originalName: string,
     displayName?: string,
   ): Promise<OsmDatasetMetadata> {
+    if (this.isCompileActive()) {
+      throw new Error('Proses kompilasi file PBF lain sedang berjalan. Harap tunggu hingga selesai.');
+    }
+
     const baseClean = path
       .basename(originalName)
       .toLowerCase()
@@ -736,6 +748,47 @@ class DatasetManager {
       throw new Error('Path indeks tujuan tidak valid.');
     }
 
+    const jobId = crypto.randomBytes(6).toString('hex');
+    const backendLabel =
+      this.storageMode === 'postgres-pgrouting' ? 'PostgreSQL + PostGIS/pgRouting' : 'indeks disk CSR';
+
+    this.compileStatus = {
+      jobId,
+      filename: originalName,
+      phase: 'pass1_ways',
+      progressPercent: 1,
+      message: `Memulai kompilasi unggahan ke ${backendLabel} untuk ${originalName}...`,
+      processedWays: 0,
+      processedNodes: 0,
+      ferryWays: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      error: null,
+      datasetId: id,
+    };
+    this.persistCompileStatus(true);
+
+    const onProgress = (u: {
+      phase: CompileJobStatus['phase'];
+      progressPercent: number;
+      message: string;
+      processedWays?: number;
+      processedNodes?: number;
+      ferryWays?: number;
+    }) => {
+      const phaseChanged = u.phase !== this.compileStatus.phase;
+      this.compileStatus = {
+        ...this.compileStatus,
+        phase: u.phase,
+        progressPercent: u.progressPercent,
+        message: u.message,
+        processedWays: u.processedWays ?? this.compileStatus.processedWays,
+        processedNodes: u.processedNodes ?? this.compileStatus.processedNodes,
+        ferryWays: u.ferryWays ?? this.compileStatus.ferryWays,
+      };
+      this.persistCompileStatus(phaseChanged);
+    };
+
     try {
       const cleanTitle =
         displayName?.trim() ||
@@ -754,6 +807,7 @@ class DatasetManager {
           name: cleanTitle,
           filename: safeFilename,
           isBuiltIn: false,
+          onProgress,
         });
         graph = new PostgresRoutingGraph(this.pgPool, meta);
       } else {
@@ -764,13 +818,32 @@ class DatasetManager {
           name: cleanTitle,
           filename: safeFilename,
           isBuiltIn: false,
+          onProgress,
         });
         graph = new DiskRoutingGraph(indexDir, meta);
       }
 
       this.graphs.set(id, graph);
-      return await this.activateDataset(id);
+      const activated = await this.activateDataset(id);
+      this.compileStatus = {
+        ...this.compileStatus,
+        phase: 'ready',
+        progressPercent: 100,
+        message: `Kompilasi unggahan ke ${backendLabel} selesai dan aktif (${meta.stats.routableNodes.toLocaleString('id-ID')} node, ${meta.stats.routableEdges.toLocaleString('id-ID')} edge).`,
+        finishedAt: new Date().toISOString(),
+      };
+      this.persistCompileStatus(true);
+      return activated;
     } catch (err) {
+      const errMsg = (err as Error).message || 'Gagal mengurai file .osm.pbf.';
+      this.compileStatus = {
+        ...this.compileStatus,
+        phase: 'failed',
+        error: errMsg,
+        message: `Kompilasi unggahan gagal: ${errMsg}`,
+        finishedAt: new Date().toISOString(),
+      };
+      this.persistCompileStatus(true);
       await fs.promises.unlink(destPath).catch(() => undefined);
       await fs.promises.rm(indexDir, { recursive: true, force: true }).catch(() => undefined);
       throw err;

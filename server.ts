@@ -99,7 +99,16 @@ function resolveLogService(category: ApiStatCategory): LogService {
   return 'system';
 }
 
+function isRoutingTimeoutError(err: unknown): boolean {
+  const pgCode = (err as { code?: string } | null)?.code;
+  if (pgCode === '57014') return true;
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return msg.includes('batas waktu pgrouting') || msg.includes('statement timeout');
+}
+
 function sendOrsError(res: express.Response, status: number, code: number, message: string) {
+  res.locals.errorMessage = message.slice(0, 300);
+  res.locals.orsErrorCode = code;
   res.status(status).json({
     error: {
       code,
@@ -211,13 +220,20 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         profile,
         { coordinates, language },
         'geojson',
+        (timing) => {
+          res.locals.perfMeta = timing;
+        },
       );
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
       res.json(result);
     } catch (err) {
-      sendOrsError(res, 400, 2000, (err as Error).message);
+      if (isRoutingTimeoutError(err)) {
+        sendOrsError(res, 504, 2004, (err as Error).message);
+      } else {
+        sendOrsError(res, 400, 2000, (err as Error).message);
+      }
     }
   };
   router.get('/v2/directions/:profile', handleDirectionsGet);
@@ -254,6 +270,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
             profile,
             req.body ?? {},
             targetFormat,
+            (timing) => {
+              res.locals.perfMeta = timing;
+            },
           );
           await cacheStore.setJson('route', cacheKey, result, 300);
           res.setHeader('X-Cache', 'MISS');
@@ -299,7 +318,11 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         }
         res.json(result);
       } catch (err) {
-        sendOrsError(res, 400, 2003, (err as Error).message);
+        if (isRoutingTimeoutError(err)) {
+          sendOrsError(res, 504, 2004, (err as Error).message);
+        } else {
+          sendOrsError(res, 400, 2003, (err as Error).message);
+        }
       }
     };
   };
@@ -874,14 +897,19 @@ async function startServer() {
           (resolvedCtx.apiKeyName ? `key:${resolvedCtx.apiKeyName}` : 'public');
         const cacheHeader = res.getHeader('X-Cache');
         const statusSummary =
-          res.statusCode >= 500
-            ? 'Kesalahan server'
-            : res.statusCode >= 400
-              ? 'Permintaan ditolak / tidak valid'
-              : elapsedMs > 1500
-                ? 'Respons lambat'
-                : 'OK';
+          res.statusCode === 504
+            ? 'Timeout mesin routing'
+            : res.statusCode >= 500
+              ? 'Kesalahan server'
+              : res.statusCode >= 400
+                ? 'Permintaan ditolak / tidak valid'
+                : elapsedMs > 1500
+                  ? 'Respons lambat'
+                  : 'OK';
 
+        const perfMeta = res.locals.perfMeta as Record<string, unknown> | undefined;
+        const errorMessage = res.locals.errorMessage as string | undefined;
+        const orsErrorCode = res.locals.orsErrorCode as number | undefined;
         systemLogStore.record({
           level,
           service: resolveLogService(routeMeta.category),
@@ -896,6 +924,9 @@ async function startServer() {
             category: routeMeta.category,
             endpointKey: routeMeta.endpointKey,
             ...(cacheHeader ? { cache: String(cacheHeader) } : {}),
+            ...(perfMeta ? { timing: perfMeta } : {}),
+            ...(errorMessage ? { error: errorMessage } : {}),
+            ...(orsErrorCode !== undefined ? { errorCode: orsErrorCode } : {}),
           },
         });
       }

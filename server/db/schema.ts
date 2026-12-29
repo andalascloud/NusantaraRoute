@@ -268,6 +268,17 @@ export async function ensurePostgisSchema(pool: Pool): Promise<{
     await pool.query('CREATE INDEX IF NOT EXISTS road_edges_osm_way_idx ON road_edges (dataset_id, osm_way_id) WHERE osm_way_id IS NOT NULL;');
     await pool.query('CREATE INDEX IF NOT EXISTS road_edges_ferry_idx ON road_edges (dataset_id) WHERE is_ferry = TRUE;');
     await pool.query('CREATE INDEX IF NOT EXISTS road_edges_geom_gix ON road_edges USING GIST (geom);');
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS road_edges_arterial_geom_gix
+      ON road_edges USING GIST (geom)
+      WHERE is_ferry = TRUE OR highway IN (
+        'motorway', 'motorway_link',
+        'trunk', 'trunk_link',
+        'primary', 'primary_link',
+        'secondary', 'secondary_link',
+        'tertiary', 'tertiary_link'
+      );
+    `);
     await pool.query('CREATE INDEX IF NOT EXISTS locations_geom_gix ON locations USING GIST (geom);');
     await pool.query('CREATE INDEX IF NOT EXISTS locations_layer_name_idx ON locations (dataset_id, layer, lower(name));');
     await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS custom_pois_target_osm_uidx ON custom_pois (target_osm_type, target_osm_id) WHERE target_osm_type IS NOT NULL AND target_osm_id IS NOT NULL;');

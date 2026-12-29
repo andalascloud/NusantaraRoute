@@ -1,9 +1,41 @@
 services:
   postgis:
-    image: pgrouting/pgrouting:16-3.4-3.6
+    image: pgrouting/pgrouting:16-3.7-4.0
     container_name: nusantara-postgis
     restart: unless-stopped
-    shm_size: "512mb"
+    shm_size: "2gb"
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=2GB"
+      - "-c"
+      - "effective_cache_size=5GB"
+      - "-c"
+      - "work_mem=64MB"
+      - "-c"
+      - "maintenance_work_mem=512MB"
+      - "-c"
+      - "temp_buffers=32MB"
+      - "-c"
+      - "wal_buffers=16MB"
+      - "-c"
+      - "max_wal_size=2GB"
+      - "-c"
+      - "min_wal_size=512MB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "effective_io_concurrency=200"
+      - "-c"
+      - "max_connections=40"
+      - "-c"
+      - "max_worker_processes=4"
+      - "-c"
+      - "max_parallel_workers=4"
+      - "-c"
+      - "max_parallel_workers_per_gather=2"
     environment:
       POSTGRES_USER: ${SQL_USER:-nusantara}
       POSTGRES_PASSWORD: ${SQL_PASSWORD:?Atur SQL_PASSWORD di file .env sebelum menjalankan docker compose}
@@ -51,7 +83,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      NODE_OPTIONS: "--max-old-space-size=2048"
+      NODE_OPTIONS: "--max-old-space-size=1024"
       SQL_HOST: postgis
       SQL_PORT: 5432
       SQL_USER: ${SQL_USER:-nusantara}

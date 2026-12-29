@@ -554,11 +554,21 @@ function convertDistance(meters: number, units: 'm' | 'km' | 'mi'): number {
   return Number(meters.toFixed(1));
 }
 
+export interface DirectionsTimingMeta {
+  snapMs: number;
+  routeMs: number;
+  assembleMs: number;
+  edgeCount: number;
+  legs: number;
+  storageEngine: string;
+}
+
 export async function computeDirections(
   graph: RoutingGraphStore,
   profile: OrsProfile,
   req: DirectionsRequest,
   format: 'json' | 'geojson' = 'json',
+  onTiming?: (meta: DirectionsTimingMeta) => void,
 ) {
   const coords = req.coordinates;
   if (!Array.isArray(coords) || coords.length < 2 || coords.length > 50) {
@@ -572,6 +582,7 @@ export async function computeDirections(
   const includeGeometry = req.geometry !== false;
   const avoidFeatures = req.options?.avoid_features ?? [];
 
+  const tSnapStart = performance.now();
   const snappedIndices: number[] = [];
   for (let i = 0; i < coords.length; i++) {
     const pt = coords[i];
@@ -586,6 +597,11 @@ export async function computeDirections(
     }
     snappedIndices.push(snapped.nodeIndex);
   }
+  const snapMs = Number((performance.now() - tSnapStart).toFixed(2));
+
+  let routeMsAcc = 0;
+  let assembleMsAcc = 0;
+  let totalEdgeCount = 0;
 
   const allCoords: [number, number][] = [];
   const wayPoints: number[] = [0];
@@ -609,10 +625,32 @@ export async function computeDirections(
   let totalMeters = 0;
   let totalSeconds = 0;
 
-  for (let leg = 0; leg < snappedIndices.length - 1; leg++) {
+  const legCount = snappedIndices.length - 1;
+  const legEdgesList: (GraphEdge[] | null)[] = new Array(legCount).fill(null);
+  const tRouteStart = performance.now();
+  const maxConcurrency = Math.min(4, Math.max(1, legCount));
+  let nextLeg = 0;
+  const workers = Array.from({ length: maxConcurrency }, async () => {
+    while (nextLeg < legCount) {
+      const leg = nextLeg++;
+      const startIdx = snappedIndices[leg];
+      const endIdx = snappedIndices[leg + 1];
+      legEdgesList[leg] = await findShortestPath(
+        graph,
+        startIdx,
+        endIdx,
+        profile,
+        preference,
+        avoidFeatures,
+      );
+    }
+  });
+  await Promise.all(workers);
+  routeMsAcc = performance.now() - tRouteStart;
+
+  for (let leg = 0; leg < legCount; leg++) {
     const startIdx = snappedIndices[leg];
-    const endIdx = snappedIndices[leg + 1];
-    const edges = await findShortestPath(graph, startIdx, endIdx, profile, preference, avoidFeatures);
+    const edges = legEdgesList[leg];
 
     if (!edges) {
       throw new Error(
@@ -620,9 +658,21 @@ export async function computeDirections(
       );
     }
 
+    totalEdgeCount += edges.length;
+    const tAssembleStart = performance.now();
+
     if (allCoords.length === 0) {
-      const n0 = await graph.getNode(startIdx);
-      allCoords.push([Number(n0.lon.toFixed(6)), Number(n0.lat.toFixed(6))]);
+      const firstEdge = edges[0];
+      if (
+        firstEdge &&
+        firstEdge.fromLon !== undefined &&
+        firstEdge.fromLat !== undefined
+      ) {
+        allCoords.push([Number(firstEdge.fromLon.toFixed(6)), Number(firstEdge.fromLat.toFixed(6))]);
+      } else {
+        const n0 = await graph.getNode(startIdx);
+        allCoords.push([Number(n0.lon.toFixed(6)), Number(n0.lat.toFixed(6))]);
+      }
     }
 
     let legMeters = 0;
@@ -646,10 +696,22 @@ export async function computeDirections(
 
     for (let eIdx = 0; eIdx < edges.length; eIdx++) {
       const e = edges[eIdx];
-      const fromNode = await graph.getNode(e.from);
-      const toNode = await graph.getNode(e.to);
+      let fromLon = e.fromLon;
+      let fromLat = e.fromLat;
+      if (fromLon === undefined || fromLat === undefined) {
+        const fn = await graph.getNode(e.from);
+        fromLon = fn.lon;
+        fromLat = fn.lat;
+      }
+      let toLon = e.toLon;
+      let toLat = e.toLat;
+      if (toLon === undefined || toLat === undefined) {
+        const tn = await graph.getNode(e.to);
+        toLon = tn.lon;
+        toLat = tn.lat;
+      }
       const ptIdxBefore = allCoords.length - 1;
-      allCoords.push([Number(toNode.lon.toFixed(6)), Number(toNode.lat.toFixed(6))]);
+      allCoords.push([Number(toLon.toFixed(6)), Number(toLat.toFixed(6))]);
       const ptIdxAfter = allCoords.length - 1;
 
       const eDur = edgeDurationSeconds(e, profile);
@@ -657,7 +719,7 @@ export async function computeDirections(
       legSeconds += eDur;
       if (e.ferry) hasFerry = true;
 
-      const brg = bearingDeg(fromNode.lon, fromNode.lat, toNode.lon, toNode.lat);
+      const brg = bearingDeg(fromLon, fromLat, toLon, toLat);
 
       if (!currentStep) {
         currentStep = {
@@ -749,7 +811,17 @@ export async function computeDirections(
           }))
         : [],
     });
+    assembleMsAcc += performance.now() - tAssembleStart;
   }
+
+  onTiming?.({
+    snapMs,
+    routeMs: Number(routeMsAcc.toFixed(2)),
+    assembleMs: Number(assembleMsAcc.toFixed(2)),
+    edgeCount: totalEdgeCount,
+    legs: snappedIndices.length - 1,
+    storageEngine: graph.findShortestPathNative ? 'postgres-pgrouting' : 'disk-csr',
+  });
 
   let minLon = Infinity;
   let minLat = Infinity;

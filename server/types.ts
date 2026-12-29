@@ -97,6 +97,10 @@ export interface GraphEdge {
   allowHgv: boolean;
   allowBike: boolean;
   allowFoot: boolean;
+  fromLon?: number;
+  fromLat?: number;
+  toLon?: number;
+  toLat?: number;
 }
 
 export interface SpatialLocationRecord {
