@@ -11,7 +11,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: NavTab; label: string; minRoles?: UserRole[] }[] = [
   { id: 'console', label: 'Konsol Peta' },
-  { id: 'datasets', label: 'Dataset PBF' },
+  { id: 'datasets', label: 'Mesin & PMTiles' },
   { id: 'spatial', label: 'Kelola Data', minRoles: ['admin', 'editor'] },
   { id: 'monitoring', label: 'Monitoring' },
   { id: 'docs', label: 'Dokumentasi API' },

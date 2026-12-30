@@ -5,9 +5,11 @@ import path from 'node:path';
 import type { Pool } from 'pg';
 import { apiKeyStore } from './apiKeyStore.ts';
 import { cacheStore } from './cacheStore.ts';
+import { customLayerStore } from './customLayerStore.ts';
 import { customOverlayStore } from './customOverlayStore.ts';
 import { getPgPool, isPostgresConfigured, verifyPostgresAvailable } from './db/pool.ts';
 import { ensurePostgisSchema } from './db/schema.ts';
+import { pmtilesService } from './pmtilesService.ts';
 import { systemLogStore } from './logStore.ts';
 import { requestStatsStore } from './requestStatsStore.ts';
 import { userStore } from './userStore.ts';
@@ -221,11 +223,15 @@ class DatasetManager {
       if (pool) {
         this.pgPool = pool;
         this.postgisInfo = await ensurePostgisSchema(pool);
-        this.storageMode = 'postgres-pgrouting';
+        // PostGIS is now dedicated to Custom POI, Street Overrides, and Custom Layers.
+        // Routing runs directly via Valhalla (with lightweight local Disk CSR fallback).
+        this.storageMode = 'disk-csr';
       }
     }
 
     await customOverlayStore.init(this.pgPool);
+    await customLayerStore.init(this.pgPool);
+    await pmtilesService.init();
     await userStore.init(this.pgPool);
     await apiKeyStore.init(this.pgPool);
     await requestStatsStore.init(this.pgPool);
@@ -245,20 +251,17 @@ class DatasetManager {
     await ensureBuiltInJakartaPbf(jakartaPbfPath);
     await ensureBuiltInInterIslandPbf(interIslandPbfPath);
 
-    if (this.storageMode === 'postgres-pgrouting' && this.pgPool) {
-      await this.initFromPostgres(this.pgPool, jakartaPbfPath, interIslandPbfPath);
-    } else {
-      await this.initFromDiskCsr(jakartaPbfPath, interIslandPbfPath);
-    }
+    await this.initFromDiskCsr(jakartaPbfPath, interIslandPbfPath);
 
     this.initialized = true;
     const activeMeta = this.getActiveGraph().metadata;
     systemLogStore.info(
       'system',
-      `Mesin NusantaraRoute aktif (${this.storageMode}) · Dataset: ${activeMeta.name}`,
+      `Mesin NusantaraRoute aktif (Valhalla/Disk CSR · PostGIS Custom POI & Layer) · Dataset lokal: ${activeMeta.name}`,
       {
         meta: {
           storageMode: this.storageMode,
+          postgisConnected: Boolean(this.pgPool),
           activeDatasetId: activeMeta.id,
           routableNodes: activeMeta.stats.routableNodes,
           routableEdges: activeMeta.stats.routableEdges,
@@ -864,10 +867,7 @@ class DatasetManager {
     this.graphs.delete(id);
 
     if (this.pgPool) {
-      await this.pgPool.query('DELETE FROM road_edges WHERE dataset_id = $1', [id]);
-      await this.pgPool.query('DELETE FROM road_nodes WHERE dataset_id = $1', [id]);
-      await this.pgPool.query('DELETE FROM locations WHERE dataset_id = $1', [id]);
-      await this.pgPool.query('DELETE FROM datasets WHERE id = $1', [id]);
+      await this.pgPool.query('DELETE FROM datasets WHERE id = $1', [id]).catch(() => undefined);
     }
 
     for (const rootIdx of [BASE_INDEX_DIR, this.writableIndexDir]) {

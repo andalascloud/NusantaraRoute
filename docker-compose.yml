@@ -3,25 +3,25 @@ services:
     image: pgrouting/pgrouting:16-3.7-4.0
     container_name: nusantara-postgis
     restart: unless-stopped
-    shm_size: "2gb"
+    shm_size: "512mb"
     command:
       - "postgres"
       - "-c"
-      - "shared_buffers=2GB"
+      - "shared_buffers=512MB"
       - "-c"
-      - "effective_cache_size=5GB"
+      - "effective_cache_size=1GB"
       - "-c"
-      - "work_mem=64MB"
+      - "work_mem=32MB"
       - "-c"
-      - "maintenance_work_mem=512MB"
+      - "maintenance_work_mem=256MB"
       - "-c"
-      - "temp_buffers=32MB"
+      - "temp_buffers=16MB"
       - "-c"
       - "wal_buffers=16MB"
       - "-c"
-      - "max_wal_size=2GB"
+      - "max_wal_size=1GB"
       - "-c"
-      - "min_wal_size=512MB"
+      - "min_wal_size=256MB"
       - "-c"
       - "checkpoint_completion_target=0.9"
       - "-c"
@@ -30,12 +30,6 @@ services:
       - "effective_io_concurrency=200"
       - "-c"
       - "max_connections=40"
-      - "-c"
-      - "max_worker_processes=4"
-      - "-c"
-      - "max_parallel_workers=4"
-      - "-c"
-      - "max_parallel_workers_per_gather=2"
     environment:
       POSTGRES_USER: ${SQL_USER:-nusantara}
       POSTGRES_PASSWORD: ${SQL_PASSWORD:?Atur SQL_PASSWORD di file .env sebelum menjalankan docker compose}
@@ -50,6 +44,36 @@ services:
       timeout: 5s
       retries: 10
       start_period: 15s
+
+  valhalla:
+    image: ghcr.io/gis-ops/docker-valhalla/valhalla:latest
+    container_name: nusantara-valhalla
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    volumes:
+      # Letakkan file .osm.pbf (mis. indonesia.osm.pbf) langsung di ./data/pbf
+      - ./data/pbf:/custom_files
+    environment:
+      tile_urls: ""
+      serve_tiles: "True"
+      build_tar: "True"
+      build_elevation: "False"
+      build_admins: "False"
+      build_time_zones: "False"
+      server_threads: "4"
+      force_rebuild: "False"
+      use_tiles_ignore_pbf: "True"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf http://127.0.0.1:8002/status || exit 1"
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
 
   redis:
     image: redis:7-alpine
@@ -78,12 +102,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      valhalla:
+        condition: service_started
     ports:
       - "3000:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
       NODE_OPTIONS: "--max-old-space-size=1024"
+      VALHALLA_URL: http://valhalla:8002
+      PMTILES_FILE: ${PMTILES_FILE:-}
       SQL_HOST: postgis
       SQL_PORT: 5432
       SQL_USER: ${SQL_USER:-nusantara}
@@ -95,8 +123,10 @@ services:
       ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
       SESSION_SECRET: ${SESSION_SECRET:-}
     volumes:
-      # Letakkan file .osm.pbf berukuran besar (mis. indonesia-261204.osm.pbf) ke ./data/pbf
+      # Letakkan file .osm.pbf ke ./data/pbf (dibaca langsung oleh Valhalla)
       - ./data/pbf:/app/data/pbf
+      # Letakkan arsip basemap vector tile .pmtiles ke ./data/pmtiles
+      - ./data/pmtiles:/app/data/pmtiles
       - ./data/index:/app/data/index
       - ./data/tmp:/app/data/tmp
     healthcheck:

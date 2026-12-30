@@ -34,6 +34,8 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [categoriesVersion, setCategoriesVersion] = useState(0);
+  const [customLayersVersion, setCustomLayersVersion] = useState(0);
+  const [pmtilesRefreshKey, setPmtilesRefreshKey] = useState(0);
 
   const fetchAuthStatus = useCallback(async (tokenOverride?: string | null) => {
     try {
@@ -234,7 +236,7 @@ export default function App() {
 
   const mobileNavItems: { id: NavTab; label: string }[] = [
     { id: 'console', label: 'Konsol Peta' },
-    { id: 'datasets', label: 'Dataset PBF' },
+    { id: 'datasets', label: 'Mesin & PMTiles' },
     ...(authUser.role !== 'viewer' ? [{ id: 'spatial' as const, label: 'Kelola Data' }] : []),
     { id: 'monitoring', label: 'Monitoring' },
     { id: 'docs', label: 'Dokumentasi API' },
@@ -280,6 +282,8 @@ export default function App() {
           activeService={activeService}
           onServiceChange={setActiveService}
           categoriesRefreshKey={categoriesVersion}
+          customLayersVersion={customLayersVersion}
+          pmtilesRefreshKey={pmtilesRefreshKey}
           authToken={authToken}
         />
       )}
@@ -298,6 +302,7 @@ export default function App() {
           userRole={authUser.role}
           onAuthExpired={handleLogout}
           onDatasetsUpdated={() => fetchDatasets(authToken)}
+          onPmtilesChanged={() => setPmtilesRefreshKey((v) => v + 1)}
         />
       )}
 
@@ -309,6 +314,7 @@ export default function App() {
           currentUserId={authUser.id}
           onAuthExpired={handleLogout}
           onOverlayChanged={() => setCategoriesVersion((v) => v + 1)}
+          onCustomLayersChanged={() => setCustomLayersVersion((v) => v + 1)}
         />
       )}
 

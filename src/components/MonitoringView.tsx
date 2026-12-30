@@ -462,16 +462,16 @@ export function MonitoringView({ authToken, userRole, onAuthExpired }: Monitorin
 
                     <div className="bg-white border border-slate-200 rounded-lg p-4">
                       <div className="text-xs font-medium text-slate-500">
-                        Database &amp; Cache Layer
+                        Mesin Routing &amp; PostGIS
                       </div>
                       <div className="mt-2 text-lg font-bold text-slate-900">
-                        {metrics.storage.postgresUp
-                          ? 'PostgreSQL + PostGIS'
-                          : 'Disk CSR (Lokal)'}
+                        {metrics.valhalla?.reachable
+                          ? 'Valhalla Direct PBF'
+                          : 'Disk CSR (Fallback)'}
                       </div>
                       <div className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums">
                         {metrics.storage.postgresUp
-                          ? `Ping ${metrics.storage.postgresPingMs ?? 0} ms`
+                          ? `PostGIS ${metrics.storage.postgresPingMs ?? 0} ms`
                           : 'PG nonaktif'}
                         <span aria-hidden="true"> · </span>
                         {metrics.cache.connected ? 'Redis Aktif' : 'LRU Memori'} (
@@ -495,7 +495,17 @@ export function MonitoringView({ authToken, userRole, onAuthExpired }: Monitorin
                       </span>
                       <span aria-hidden="true" className="text-slate-300">·</span>
                       <span>
-                        PID: <strong className="text-slate-900">{metrics.pid}</strong>
+                        Basemap:{' '}
+                        <strong className="text-slate-900">
+                          {metrics.pmtiles?.basemapMode === 'pmtiles'
+                            ? `PMTiles (${metrics.pmtiles.activeFile})`
+                            : 'OSM Raster'}
+                        </strong>
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                      <span>
+                        Custom Layer:{' '}
+                        <strong className="text-slate-900">{metrics.customLayersCount ?? 0}</strong>
                       </span>
                       {metrics.storage.postgresUp && (
                         <>
@@ -513,7 +523,7 @@ export function MonitoringView({ authToken, userRole, onAuthExpired }: Monitorin
 
                     <div className="flex flex-wrap items-center gap-3 text-slate-600 font-mono tabular-nums">
                       <span>
-                        Dataset:{' '}
+                        Dataset lokal:{' '}
                         <strong className="text-slate-900">
                           {metrics.dataset.activeName ?? 'Tidak ada'}
                         </strong>

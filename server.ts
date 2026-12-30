@@ -19,14 +19,18 @@ import {
   type RequestAuthContext,
 } from './server/auth.ts';
 import { cacheStore } from './server/cacheStore.ts';
+import { customLayerStore } from './server/customLayerStore.ts';
 import { customOverlayStore } from './server/customOverlayStore.ts';
 import { BASE_PBF_DIR, datasetManager } from './server/datasetManager.ts';
+import { dropLegacyRoutingTables, inspectLegacyRoutingTables } from './server/db/schema.ts';
 import { queryPois, reverseGeocode, searchGeocode } from './server/engine/geocodePois.ts';
 import { computeDirections, computeMatrix } from './server/engine/graphRouter.ts';
 import { computeIsochrones } from './server/engine/isochrones.ts';
 import { solveOptimization } from './server/engine/vrpSolver.ts';
+import { parseCustomLayerFile } from './server/layerImporter.ts';
 import { systemLogStore } from './server/logStore.ts';
 import { metricsCollector } from './server/metricsCollector.ts';
+import { pmtilesService } from './server/pmtilesService.ts';
 import { normalizeApiRoute, requestStatsStore } from './server/requestStatsStore.ts';
 import { buildSpatialV1Router } from './server/spatialApiRouter.ts';
 import type {
@@ -38,6 +42,15 @@ import type {
   UserRole,
 } from './server/types.ts';
 import { userStore } from './server/userStore.ts';
+import {
+  computeDirectionsValhalla,
+  computeIsochronesValhalla,
+  computeMatrixValhalla,
+  computeOptimizationValhalla,
+  computeSnapValhalla,
+  probeValhallaStatus,
+  shouldUseValhalla,
+} from './server/valhallaClient.ts';
 import { buildMapStyleJson, generateVectorTile } from './server/vectorTileService.ts';
 
 const PORT = 3000;
@@ -201,7 +214,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
       const coordinates = [parsePair(startStr), parsePair(endStr)];
       const graph = datasetManager.getActiveGraph();
 
+      const useValhalla = await shouldUseValhalla();
       const cacheKey = hashCacheKey('dir-get', {
+        engine: useValhalla ? 'valhalla' : 'disk-csr',
         ds: graph.metadata.id,
         profile,
         coordinates,
@@ -215,15 +230,22 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         return;
       }
 
-      const result = await computeDirections(
-        graph,
-        profile,
-        { coordinates, language },
-        'geojson',
-        (timing) => {
-          res.locals.perfMeta = timing;
-        },
-      );
+      let result: unknown;
+      if (useValhalla) {
+        const vRes = await computeDirectionsValhalla(profile, { coordinates, language }, 'geojson');
+        result = vRes.result;
+        res.locals.perfMeta = vRes.timing;
+      } else {
+        result = await computeDirections(
+          graph,
+          profile,
+          { coordinates, language },
+          'geojson',
+          (timing) => {
+            res.locals.perfMeta = timing;
+          },
+        );
+      }
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
@@ -254,7 +276,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         const profile = assertProfile(req.params.profile);
         const graph = datasetManager.getActiveGraph();
         const targetFormat = format === 'gpx' ? 'geojson' : format;
+        const useValhalla = await shouldUseValhalla();
         const cacheKey = hashCacheKey('dir-post', {
+          engine: useValhalla ? 'valhalla' : 'disk-csr',
           ds: graph.metadata.id,
           profile,
           format: targetFormat,
@@ -265,15 +289,21 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         if (result) {
           res.setHeader('X-Cache', 'HIT');
         } else {
-          result = await computeDirections(
-            graph,
-            profile,
-            req.body ?? {},
-            targetFormat,
-            (timing) => {
-              res.locals.perfMeta = timing;
-            },
-          );
+          if (useValhalla) {
+            const vRes = await computeDirectionsValhalla(profile, req.body ?? {}, targetFormat);
+            result = vRes.result;
+            res.locals.perfMeta = vRes.timing;
+          } else {
+            result = await computeDirections(
+              graph,
+              profile,
+              req.body ?? {},
+              targetFormat,
+              (timing) => {
+                res.locals.perfMeta = timing;
+              },
+            );
+          }
           await cacheStore.setJson('route', cacheKey, result, 300);
           res.setHeader('X-Cache', 'MISS');
         }
@@ -470,7 +500,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
     try {
       const profile = assertProfile(req.params.profile);
       const graph = datasetManager.getActiveGraph();
+      const useValhalla = await shouldUseValhalla();
       const cacheKey = hashCacheKey('matrix', {
+        engine: useValhalla ? 'valhalla' : 'disk-csr',
         ds: graph.metadata.id,
         profile,
         body: req.body ?? {},
@@ -482,7 +514,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         return;
       }
 
-      const result = await computeMatrix(graph, profile, req.body ?? {});
+      const result = useValhalla
+        ? await computeMatrixValhalla(profile, req.body ?? {})
+        : await computeMatrix(graph, profile, req.body ?? {});
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.json(result);
@@ -498,7 +532,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
     try {
       const profile = assertProfile(req.params.profile);
       const graph = datasetManager.getActiveGraph();
+      const useValhalla = await shouldUseValhalla();
       const cacheKey = hashCacheKey('iso', {
+        engine: useValhalla ? 'valhalla' : 'disk-csr',
         ds: graph.metadata.id,
         profile,
         body: req.body ?? {},
@@ -511,7 +547,9 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         return;
       }
 
-      const result = await computeIsochrones(graph, profile, req.body ?? {});
+      const result = useValhalla
+        ? await computeIsochronesValhalla(profile, req.body ?? {})
+        : await computeIsochrones(graph, profile, req.body ?? {});
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
@@ -538,40 +576,53 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         const maxRadiusM = Number.isFinite(rawRadius) && rawRadius > 0 ? rawRadius : 5000;
         const graph = datasetManager.getActiveGraph();
 
-        const snappedResults: (
+        const useValhalla = await shouldUseValhalla();
+        let snappedResults: (
           | { location: [number, number]; name: string; snapped_distance: number }
           | null
-        )[] = [];
+        )[];
 
-        for (let i = 0; i < locations.length; i++) {
-          const pt = locations[i];
-          if (!Array.isArray(pt) || pt.length < 2) {
-            snappedResults.push(null);
-            continue;
+        if (useValhalla) {
+          const vSnap = await computeSnapValhalla(
+            profile,
+            locations as [number, number][],
+            maxRadiusM,
+          );
+          snappedResults = vSnap.locations;
+        } else {
+          snappedResults = [];
+          for (let i = 0; i < locations.length; i++) {
+            const pt = locations[i];
+            if (!Array.isArray(pt) || pt.length < 2) {
+              snappedResults.push(null);
+              continue;
+            }
+            const lon = Number(pt[0]);
+            const lat = Number(pt[1]);
+            if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+              snappedResults.push(null);
+              continue;
+            }
+            const snap = await graph.snapToNearestNode(lon, lat, profile);
+            if (!snap || snap.distanceMeters > maxRadiusM) {
+              snappedResults.push(null);
+              continue;
+            }
+            const node = await graph.getNode(snap.nodeIndex);
+            const edges = await graph.getEdges(snap.nodeIndex);
+            const firstNamed = edges.find((e) => e.name && e.name !== 'Jalan Tanpa Nama');
+            snappedResults.push({
+              location: [Number(node.lon.toFixed(6)), Number(node.lat.toFixed(6))],
+              name: firstNamed?.name ?? '',
+              snapped_distance: Number(snap.distanceMeters.toFixed(2)),
+            });
           }
-          const lon = Number(pt[0]);
-          const lat = Number(pt[1]);
-          if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
-            snappedResults.push(null);
-            continue;
-          }
-          const snap = await graph.snapToNearestNode(lon, lat, profile);
-          if (!snap || snap.distanceMeters > maxRadiusM) {
-            snappedResults.push(null);
-            continue;
-          }
-          const node = await graph.getNode(snap.nodeIndex);
-          const edges = await graph.getEdges(snap.nodeIndex);
-          const firstNamed = edges.find((e) => e.name && e.name !== 'Jalan Tanpa Nama');
-          snappedResults.push({
-            location: [Number(node.lon.toFixed(6)), Number(node.lat.toFixed(6))],
-            name: firstNamed?.name ?? '',
-            snapped_distance: Number(snap.distanceMeters.toFixed(2)),
-          });
         }
 
         const metadata = {
-          attribution: 'openrouteservice.org | OpenStreetMap contributors',
+          attribution: useValhalla
+            ? 'Valhalla Routing Engine | OpenStreetMap contributors'
+            : 'openrouteservice.org | OpenStreetMap contributors',
           service: 'snap',
           timestamp: Date.now(),
           query: {
@@ -582,7 +633,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
             ...(body.id !== undefined ? { id: body.id } : {}),
           },
           engine: {
-            version: getEngineVersion(),
+            version: useValhalla ? 'valhalla-direct-pbf' : getEngineVersion(),
             build_date: graph.metadata.loadedAt,
             graph_date: graph.metadata.loadedAt,
           },
@@ -624,7 +675,10 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   // 4. Optimization (VRP)
   const handleOptimization = async (req: express.Request, res: express.Response) => {
     try {
-      const result = await solveOptimization(datasetManager.getActiveGraph(), req.body ?? {});
+      const useValhalla = await shouldUseValhalla();
+      const result = useValhalla
+        ? await computeOptimizationValhalla(req.body ?? {})
+        : await solveOptimization(datasetManager.getActiveGraph(), req.body ?? {});
       res.json(result);
     } catch (err) {
       sendOrsError(res, 400, 5003, (err as Error).message);
@@ -1866,6 +1920,296 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // =========================================================================
+  // ENGINE STATUS, PMTILES BASEMAP, LEGACY CLEANUP & CUSTOM LAYERS (POSTGIS)
+  // =========================================================================
+  app.get('/api/engine/status', requireAuth, async (_req, res) => {
+    try {
+      const [valhalla, pmtiles, customLayersCount] = await Promise.all([
+        probeValhallaStatus(),
+        pmtilesService.getStatus(),
+        customLayerStore.getCount(),
+      ]);
+      res.json({
+        valhalla,
+        storage: datasetManager.getStorageStatus(),
+        postgisConnected: Boolean(datasetManager.getPgPool()),
+        pmtiles: {
+          activeFile: pmtiles.activeFile,
+          activeMode: pmtiles.activeMode,
+          totalFiles: pmtiles.files.length,
+        },
+        customLayersCount,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/pmtiles/status', async (_req, res) => {
+    try {
+      const status = await pmtilesService.getStatus();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.options('/api/pmtiles/file/:filename', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+    res.status(204).end();
+  });
+
+  app.get('/api/pmtiles/file/:filename', (req, res) => {
+    const resolved = pmtilesService.resolveSafeFilePath(req.params.filename);
+    if (!resolved) {
+      res.status(404).json({ error: 'Arsip .pmtiles tidak ditemukan.' });
+      return;
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.sendFile(resolved.filename, {
+      root: path.dirname(resolved.fullPath),
+      dotfiles: 'deny',
+    });
+  });
+
+  app.post('/api/pmtiles/select', requireRole('admin'), async (req, res) => {
+    try {
+      const filename =
+        typeof req.body?.filename === 'string' && req.body.filename.trim().length > 0
+          ? req.body.filename.trim()
+          : null;
+      const status = await pmtilesService.selectFile(filename);
+      systemLogStore.info(
+        'tiles',
+        `Basemap diubah ke ${status.activeMode === 'pmtiles' ? status.activeFile : 'OpenStreetMap Raster Fallback'}`,
+      );
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/admin/legacy-routing-tables', requireRole('admin'), async (_req, res) => {
+    try {
+      const status = await inspectLegacyRoutingTables(datasetManager.getPgPool());
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/legacy-routing-tables/drop', requireRole('admin'), async (_req, res) => {
+    try {
+      const pool = datasetManager.getPgPool();
+      if (!pool) {
+        res.status(400).json({ error: 'PostgreSQL/PostGIS tidak terhubung pada instance ini.' });
+        return;
+      }
+      const result = await dropLegacyRoutingTables(pool);
+      systemLogStore.warn(
+        'datasets',
+        `Tabel routing lama PostGIS dihapus: ${result.droppedTables.join(', ') || '(tidak ada)'}`,
+        {
+          meta: {
+            droppedTables: result.droppedTables,
+            reclaimedBytes: result.reclaimedBytes,
+            deletedDatasetRows: result.deletedDatasetRows,
+          },
+        },
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  const layerUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 25 * 1024 * 1024 },
+  });
+
+  app.get('/api/custom-layers', requireAuth, async (_req, res) => {
+    try {
+      const layers = await customLayerStore.listLayers();
+      res.json({
+        layers,
+        storageBackend: datasetManager.getPgPool() ? 'postgis' : 'disk',
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/custom-layers/:id/geojson', requireAuth, async (req, res) => {
+    try {
+      let bbox: [number, number, number, number] | undefined;
+      if (typeof req.query.bbox === 'string') {
+        const parts = req.query.bbox.split(',').map((v) => Number(v.trim()));
+        if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+          bbox = [parts[0], parts[1], parts[2], parts[3]];
+        }
+      }
+      const geojson = await customLayerStore.getLayerGeoJson(req.params.id, bbox);
+      if (!geojson) {
+        res.status(404).json({ error: 'Custom layer tidak ditemukan.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.json(geojson);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/custom-layers/:id/export', requireAuth, async (req, res) => {
+    try {
+      const geojson = await customLayerStore.getLayerGeoJson(req.params.id);
+      if (!geojson) {
+        res.status(404).json({ error: 'Custom layer tidak ditemukan.' });
+        return;
+      }
+      const safeSlug = geojson.layer.name
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .slice(0, 48);
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeSlug || 'custom-layer'}.geojson"`,
+      );
+      res.json({
+        type: 'FeatureCollection',
+        name: geojson.layer.name,
+        features: geojson.features,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post(
+    '/api/custom-layers/preview',
+    requireRole('admin', 'editor'),
+    layerUpload.single('file'),
+    async (req, res) => {
+      try {
+        const file = req.file;
+        if (!file) {
+          res.status(400).json({ error: 'Pilih file layer terlebih dahulu.' });
+          return;
+        }
+        const parsed = await parseCustomLayerFile({
+          buffer: file.buffer,
+          originalName: file.originalname,
+          latColumn: typeof req.body?.latColumn === 'string' ? req.body.latColumn : undefined,
+          lonColumn: typeof req.body?.lonColumn === 'string' ? req.body.lonColumn : undefined,
+          nameColumn: typeof req.body?.nameColumn === 'string' ? req.body.nameColumn : undefined,
+        });
+        res.json({ preview: parsed.preview });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  app.post(
+    '/api/custom-layers/import',
+    requireRole('admin', 'editor'),
+    layerUpload.single('file'),
+    async (req, res) => {
+      try {
+        const file = req.file;
+        if (!file) {
+          res.status(400).json({ error: 'Pilih file layer untuk diimpor.' });
+          return;
+        }
+        const parsed = await parseCustomLayerFile({
+          buffer: file.buffer,
+          originalName: file.originalname,
+          latColumn: typeof req.body?.latColumn === 'string' ? req.body.latColumn : undefined,
+          lonColumn: typeof req.body?.lonColumn === 'string' ? req.body.lonColumn : undefined,
+          nameColumn: typeof req.body?.nameColumn === 'string' ? req.body.nameColumn : undefined,
+        });
+        const name =
+          typeof req.body?.name === 'string' && req.body.name.trim().length > 0
+            ? req.body.name.trim()
+            : parsed.preview.suggestedName;
+        const created = await customLayerStore.createLayer({
+          name,
+          description:
+            typeof req.body?.description === 'string' ? req.body.description : undefined,
+          sourceFormat: parsed.preview.format,
+          sourceFilename: parsed.preview.sourceFilename,
+          geometryType: parsed.preview.geometryType,
+          bbox: parsed.preview.bbox,
+          propertyKeys: parsed.preview.propertyKeys,
+          color: typeof req.body?.color === 'string' ? req.body.color : undefined,
+          opacity: req.body?.opacity !== undefined ? Number(req.body.opacity) : undefined,
+          lineWidth: req.body?.lineWidth !== undefined ? Number(req.body.lineWidth) : undefined,
+          pointRadius:
+            req.body?.pointRadius !== undefined ? Number(req.body.pointRadius) : undefined,
+          features: parsed.features,
+        });
+        systemLogStore.info(
+          'spatial',
+          `Custom layer diimpor (${created.sourceFormat}): ${created.name} (${created.featureCount} fitur)`,
+          { meta: { layerId: created.id, storageBackend: created.storageBackend } },
+        );
+        res.status(201).json({
+          layer: created,
+          skippedCount: parsed.preview.skippedCount,
+        });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  app.patch('/api/custom-layers/:id', requireRole('admin', 'editor'), async (req, res) => {
+    try {
+      const updated = await customLayerStore.updateLayer(req.params.id, {
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        description:
+          typeof req.body?.description === 'string' ? req.body.description : undefined,
+        color: typeof req.body?.color === 'string' ? req.body.color : undefined,
+        opacity: req.body?.opacity !== undefined ? Number(req.body.opacity) : undefined,
+        lineWidth: req.body?.lineWidth !== undefined ? Number(req.body.lineWidth) : undefined,
+        pointRadius:
+          req.body?.pointRadius !== undefined ? Number(req.body.pointRadius) : undefined,
+        visible: typeof req.body?.visible === 'boolean' ? req.body.visible : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Custom layer tidak ditemukan.' });
+        return;
+      }
+      res.json({ layer: updated });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/custom-layers/:id', requireRole('admin', 'editor'), async (req, res) => {
+    try {
+      const ok = await customLayerStore.deleteLayer(req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Custom layer tidak ditemukan.' });
+        return;
+      }
+      res.json({ deleted: true, id: req.params.id });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 

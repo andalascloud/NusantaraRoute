@@ -1,10 +1,13 @@
 import os from 'node:os';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { cacheStore } from './cacheStore.ts';
+import { customLayerStore } from './customLayerStore.ts';
 import { datasetManager } from './datasetManager.ts';
 import { systemLogStore } from './logStore.ts';
+import { pmtilesService } from './pmtilesService.ts';
 import { requestStatsStore } from './requestStatsStore.ts';
 import type { SystemMetricsSnapshot } from './types.ts';
+import { probeValhallaStatus } from './valhallaClient.ts';
 
 interface HttpMetricSample {
   ts: number;
@@ -148,6 +151,11 @@ class MetricsCollector {
     const compileStatus = datasetManager.getCompileStatus();
     const statsSummary = requestStatsStore.getSummary(7);
     const logCounts = systemLogStore.getCountsByLevel();
+    const [valhallaStatus, pmtilesStatus, customLayersCount] = await Promise.all([
+      probeValhallaStatus().catch(() => undefined),
+      pmtilesService.getStatus().catch(() => undefined),
+      customLayerStore.getCount().catch(() => 0),
+    ]);
 
     return {
       timestamp: new Date(now).toISOString(),
@@ -199,6 +207,15 @@ class MetricsCollector {
         postgisVersion: storageStatus.postgisVersion,
         pgroutingVersion: storageStatus.pgroutingVersion,
       },
+      valhalla: valhallaStatus,
+      pmtiles: pmtilesStatus
+        ? {
+            activeFile: pmtilesStatus.activeFile,
+            basemapMode: pmtilesStatus.activeMode,
+            totalFiles: pmtilesStatus.files.length,
+          }
+        : undefined,
+      customLayersCount,
       cache: cacheStore.getStats(),
       dataset: {
         activeId: activeMeta?.id ?? null,

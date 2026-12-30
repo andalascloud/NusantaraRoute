@@ -423,6 +423,13 @@ export interface SystemMetricsSnapshot {
     postgisVersion: string | null;
     pgroutingVersion: string | null;
   };
+  valhalla?: ValhallaStatus;
+  pmtiles?: {
+    activeFile: string | null;
+    basemapMode: 'pmtiles' | 'osm-raster';
+    totalFiles: number;
+  };
+  customLayersCount?: number;
   cache: CacheStatsSnapshot;
   dataset: {
     activeId: string | null;
@@ -440,5 +447,97 @@ export interface SystemMetricsSnapshot {
     info: number;
     warn: number;
     error: number;
+  };
+}
+
+export interface ValhallaStatus {
+  configured: boolean;
+  url: string | null;
+  reachable: boolean;
+  activeEngine: 'valhalla' | 'disk-csr';
+  version: string | null;
+  tilesetLastModified: number | null;
+  latencyMs: number | null;
+  message: string;
+}
+
+export interface PmtilesFileInfo {
+  filename: string;
+  sizeBytes: number;
+  minZoom: number;
+  maxZoom: number;
+  bounds: [number, number, number, number];
+  center: [number, number, number];
+  tileType: string;
+  vectorLayerIds: string[];
+  schemaHint: 'openmaptiles' | 'protomaps' | 'generic' | 'raster';
+  isActive: boolean;
+  url: string;
+  error?: string;
+}
+
+export interface PmtilesStatus {
+  configuredFile: string | null;
+  activeFile: string | null;
+  activeMode: 'pmtiles' | 'osm-raster';
+  directory: string;
+  fallbackUrl: string;
+  files: PmtilesFileInfo[];
+}
+
+export interface LegacyRoutingTableInfo {
+  tableName: string;
+  exists: boolean;
+  sizeBytes: number;
+  estimatedRows: number;
+}
+
+export interface LegacyRoutingTablesStatus {
+  postgresAvailable: boolean;
+  tables: LegacyRoutingTableInfo[];
+  totalSizeBytes: number;
+  datasetsRowCount: number;
+}
+
+export type CustomLayerImportFormat = 'geojson' | 'shapefile-zip' | 'csv' | 'gpx' | 'kml';
+
+export interface CustomLayerRecord {
+  id: string;
+  name: string;
+  description?: string;
+  sourceFormat: CustomLayerImportFormat;
+  sourceFilename?: string;
+  geometryType: string;
+  featureCount: number;
+  color: string;
+  opacity: number;
+  lineWidth: number;
+  pointRadius: number;
+  visible: boolean;
+  bbox: [number, number, number, number] | null;
+  propertyKeys: string[];
+  storageBackend?: 'postgis' | 'disk';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomLayerPreviewResult {
+  format: CustomLayerImportFormat;
+  sourceFilename: string;
+  suggestedName: string;
+  geometryType: string;
+  validCount: number;
+  skippedCount: number;
+  skipReasons: string[];
+  bbox: [number, number, number, number] | null;
+  propertyKeys: string[];
+  csvColumns?: string[];
+  detectedLatColumn?: string | null;
+  detectedLonColumn?: string | null;
+  detectedNameColumn?: string | null;
+  sampleFeatures: Record<string, unknown>[];
+  previewGeoJson: {
+    type: 'FeatureCollection';
+    features: Record<string, unknown>[];
   };
 }

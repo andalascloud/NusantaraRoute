@@ -34,6 +34,8 @@ interface RoutingConsoleViewProps {
   activeService: ConsoleService;
   onServiceChange: (service: ConsoleService) => void;
   categoriesRefreshKey?: number;
+  customLayersVersion?: number;
+  pmtilesRefreshKey?: number;
   authToken?: string | null;
 }
 
@@ -77,6 +79,8 @@ export function RoutingConsoleView({
   activeService,
   onServiceChange,
   categoriesRefreshKey = 0,
+  customLayersVersion = 0,
+  pmtilesRefreshKey = 0,
   authToken = null,
 }: RoutingConsoleViewProps) {
   const [profile, setProfile] = useState<OrsProfile>('driving-car');
@@ -1889,6 +1893,9 @@ export function RoutingConsoleView({
             polygons={polygons}
             onMapClick={handleMapClick}
             focusCenter={focusCenter}
+            customLayersVersion={customLayersVersion}
+            pmtilesRefreshKey={pmtilesRefreshKey}
+            authToken={authToken}
           />
           <ApiInspectorDrawer exchange={exchange} />
         </main>

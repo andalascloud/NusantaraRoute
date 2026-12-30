@@ -5,13 +5,35 @@ import {
   Marker,
   NavigationControl,
   Popup,
+  addProtocol,
   setWorkerUrl,
   type GeoJSONSource,
   type MapMouseEvent,
-  type StyleSpecification,
 } from 'maplibre-gl';
+import { Protocol } from 'pmtiles';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ConsoleService, OsmDatasetMetadata } from '../types/api';
+import type {
+  ConsoleService,
+  CustomLayerRecord,
+  OsmDatasetMetadata,
+  PmtilesFileInfo,
+  PmtilesStatus,
+} from '../types/api';
+import {
+  OSM_RASTER_SOURCE,
+  PMTILES_SOURCE,
+  buildOsmBasemapStyle,
+  buildPmtilesStyle,
+  type BasemapTheme,
+} from '../utils/pmtilesStyle';
+
+let pmtilesProtocolRegistered = false;
+function ensurePmtilesProtocol() {
+  if (pmtilesProtocolRegistered || typeof window === 'undefined') return;
+  const protocol = new Protocol();
+  addProtocol('pmtiles', protocol.tile);
+  pmtilesProtocolRegistered = true;
+}
 
 export interface MapMarkerInput {
   id: string;
@@ -51,9 +73,12 @@ interface MapCanvasProps {
   onMapClick: (lon: number, lat: number) => void;
   hintText?: string;
   focusCenter?: [number, number] | null;
+  customLayersVersion?: number;
+  pmtilesRefreshKey?: number;
+  authToken?: string | null;
 }
 
-type OsmTheme = 'light' | 'dark';
+type OsmTheme = BasemapTheme;
 
 interface LayerToggleState {
   routes: boolean;
@@ -67,7 +92,6 @@ interface InspectedFeature {
   subtitle: string;
 }
 
-const OSM_RASTER_SOURCE = 'osm-raster';
 const OVERLAY_POLY_SOURCE = 'nr-route-polygons';
 const OVERLAY_LINE_SOURCE = 'nr-route-polylines';
 const OVERLAY_POI_SOURCE = 'nr-dataset-pois';
@@ -91,50 +115,6 @@ function parseDashArray(dash?: string): number[] | undefined {
   return nums.length > 0 ? nums : undefined;
 }
 
-function buildOsmBasemapStyle(theme: OsmTheme): StyleSpecification {
-  const isDim = theme === 'dark';
-  return {
-    version: 8,
-    name: isDim ? 'OpenStreetMap (Mode Redup)' : 'OpenStreetMap Standar',
-    sources: {
-      [OSM_RASTER_SOURCE]: {
-        type: 'raster',
-        tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-        tileSize: 256,
-        minzoom: 0,
-        maxzoom: 19,
-        attribution: '© OpenStreetMap contributors',
-      },
-    },
-    layers: [
-      {
-        id: 'background',
-        type: 'background',
-        paint: {
-          'background-color': isDim ? '#0f172a' : '#e2e8f0',
-        },
-      },
-      {
-        id: 'osm-tiles',
-        type: 'raster',
-        source: OSM_RASTER_SOURCE,
-        minzoom: 0,
-        maxzoom: 20,
-        paint: isDim
-          ? {
-              'raster-opacity': 0.88,
-              'raster-brightness-max': 0.72,
-              'raster-saturation': -0.25,
-              'raster-contrast': 0.14,
-            }
-          : {
-              'raster-opacity': 1,
-            },
-      },
-    ],
-  };
-}
-
 export function MapCanvas({
   dataset,
   activeService,
@@ -144,17 +124,23 @@ export function MapCanvas({
   onMapClick,
   hintText,
   focusCenter,
+  customLayersVersion = 0,
+  pmtilesRefreshKey = 0,
+  authToken = null,
 }: MapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const markerInstancesRef = useRef<Marker[]>([]);
   const hoverPopupRef = useRef<Popup | null>(null);
   const lastFittedDatasetIdRef = useRef<string | null>(null);
-  const mountedThemeRef = useRef<OsmTheme>('light');
+  const mountedStyleKeyRef = useRef<string>('osm:light');
   const poiOverlayRef = useRef<GeoJSON.FeatureCollection<GeoJSON.Point>>({
     type: 'FeatureCollection',
     features: [],
   });
+  const customLayersDataRef = useRef<
+    Array<{ layer: CustomLayerRecord; geojson: GeoJSON.FeatureCollection }>
+  >([]);
 
   const onMapClickRef = useRef(onMapClick);
   onMapClickRef.current = onMapClick;
@@ -164,6 +150,9 @@ export function MapCanvas({
   polylinesRef.current = polylines;
 
   const [theme, setTheme] = useState<OsmTheme>('light');
+  const [activePmtiles, setActivePmtiles] = useState<PmtilesFileInfo | null>(null);
+  const [pmtilesFallbackNotice, setPmtilesFallbackNotice] = useState<string | null>(null);
+  const [customLayers, setCustomLayers] = useState<CustomLayerRecord[]>([]);
   const [showLayerMenu, setShowLayerMenu] = useState(false);
   const [layersVisible, setLayersVisible] = useState<LayerToggleState>({
     routes: true,
@@ -193,7 +182,70 @@ export function MapCanvas({
   const syncOverlays = useCallback((map: MapLibreMap) => {
     try {
       const style = map.getStyle();
-      if (!style || !style.sources || !style.sources[OSM_RASTER_SOURCE]) return;
+      if (!style || !style.sources || (!style.sources[OSM_RASTER_SOURCE] && !style.sources[PMTILES_SOURCE])) return;
+
+      // 0. Custom Layers (PostGIS)
+      const activeCustomIds = new Set<string>();
+      for (const entry of customLayersDataRef.current) {
+        const { layer, geojson } = entry;
+        if (!layer.visible) continue;
+        const srcId = `nr-custom-layer-${layer.id}`;
+        activeCustomIds.add(srcId);
+        const existingSrc = map.getSource(srcId) as GeoJSONSource | undefined;
+        if (existingSrc) {
+          existingSrc.setData(geojson);
+        } else {
+          map.addSource(srcId, { type: 'geojson', data: geojson });
+          map.addLayer({
+            id: `${srcId}-fill`,
+            type: 'fill',
+            source: srcId,
+            filter: ['in', ['geometry-type'], ['literal', ['Polygon', 'MultiPolygon']]],
+            paint: {
+              'fill-color': layer.color,
+              'fill-opacity': Math.min(0.85, Math.max(0.1, layer.opacity * 0.55)),
+            },
+          });
+          map.addLayer({
+            id: `${srcId}-line`,
+            type: 'line',
+            source: srcId,
+            filter: [
+              'in',
+              ['geometry-type'],
+              ['literal', ['LineString', 'MultiLineString', 'Polygon', 'MultiPolygon']],
+            ],
+            paint: {
+              'line-color': layer.color,
+              'line-width': layer.lineWidth,
+              'line-opacity': layer.opacity,
+            },
+          });
+          map.addLayer({
+            id: `${srcId}-point`,
+            type: 'circle',
+            source: srcId,
+            filter: ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]],
+            paint: {
+              'circle-radius': layer.pointRadius,
+              'circle-color': layer.color,
+              'circle-opacity': layer.opacity,
+              'circle-stroke-color': '#ffffff',
+              'circle-stroke-width': 1.5,
+            },
+          });
+        }
+      }
+
+      // Remove stale custom layer sources no longer visible
+      for (const sourceId of Object.keys(style.sources)) {
+        if (sourceId.startsWith('nr-custom-layer-') && !activeCustomIds.has(sourceId)) {
+          [`${sourceId}-fill`, `${sourceId}-line`, `${sourceId}-point`].forEach((lid) => {
+            if (map.getLayer(lid)) map.removeLayer(lid);
+          });
+          if (map.getSource(sourceId)) map.removeSource(sourceId);
+        }
+      }
 
       // 1. Isochrone / area polygons
       const polyGeoJson: GeoJSON.FeatureCollection<GeoJSON.Polygon> = {
@@ -413,10 +465,77 @@ export function MapCanvas({
     return () => controller.abort();
   }, [dataset?.id, syncOverlays]);
 
-  // Initialize MapLibre GL map once with standard OSM raster basemap
+  // Fetch active PMTiles basemap status
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/pmtiles/status', { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<PmtilesStatus>) : null))
+      .then((status) => {
+        if (!status) {
+          setActivePmtiles(null);
+          return;
+        }
+        const active = status.activeFile
+          ? status.files.find((f) => f.filename === status.activeFile && !f.error) ?? null
+          : null;
+        setActivePmtiles(active);
+        setPmtilesFallbackNotice(null);
+      })
+      .catch(() => {
+        setActivePmtiles(null);
+      });
+    return () => controller.abort();
+  }, [pmtilesRefreshKey]);
+
+  // Load Custom Layers metadata and GeoJSON for visible layers
+  useEffect(() => {
+    if (!authToken) {
+      setCustomLayers([]);
+      customLayersDataRef.current = [];
+      if (mapRef.current) syncOverlays(mapRef.current);
+      return;
+    }
+    const controller = new AbortController();
+    const headers: HeadersInit = { Authorization: `Bearer ${authToken}` };
+    fetch('/api/custom-layers', { headers, signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(async (data: { layers?: CustomLayerRecord[] } | null) => {
+        const list = Array.isArray(data?.layers) ? data.layers : [];
+        setCustomLayers(list);
+        const visibleLayers = list.filter((l) => l.visible);
+        const loaded = await Promise.all(
+          visibleLayers.map(async (layer) => {
+            try {
+              const r = await fetch(`/api/custom-layers/${encodeURIComponent(layer.id)}/geojson`, {
+                headers,
+                signal: controller.signal,
+              });
+              if (!r.ok) return null;
+              const fc = (await r.json()) as GeoJSON.FeatureCollection;
+              return { layer, geojson: fc };
+            } catch {
+              return null;
+            }
+          }),
+        );
+        customLayersDataRef.current = loaded.filter(
+          (item): item is { layer: CustomLayerRecord; geojson: GeoJSON.FeatureCollection } =>
+            item !== null,
+        );
+        if (mapRef.current) syncOverlays(mapRef.current);
+      })
+      .catch(() => {
+        // Ignore abort / network errors
+      });
+    return () => controller.abort();
+  }, [authToken, customLayersVersion, syncOverlays]);
+
+  // Initialize MapLibre GL map once with OSM raster (switches to PMTiles once status loads)
   useEffect(() => {
     const el = containerRef.current;
     if (!el || mapRef.current) return;
+
+    ensurePmtilesProtocol();
 
     if (typeof window !== 'undefined') {
       const origin =
@@ -462,7 +581,13 @@ export function MapCanvas({
     map.on('idle', handleSync);
 
     map.on('error', (evt) => {
-      const msg = (evt as { error?: { message?: string } })?.error?.message;
+      const errEvt = evt as { error?: { message?: string }; sourceId?: string };
+      const msg = errEvt?.error?.message;
+      if (errEvt?.sourceId === PMTILES_SOURCE) {
+        setPmtilesFallbackNotice('Arsip PMTiles gagal dimuat — beralih otomatis ke OSM Raster.');
+        setActivePmtiles(null);
+        return;
+      }
       if (msg && /webgl|context|worker|style/i.test(msg)) {
         setMapError(`Gagal memuat engine peta: ${msg}`);
       }
@@ -484,6 +609,28 @@ export function MapCanvas({
           title: String(props.name || 'Point of Interest'),
           subtitle: `${String(props.category || 'POI')} · Sumber: ${String(props.source || 'osm')}`,
         });
+      } else {
+        const styleLayers = (map.getStyle()?.layers ?? [])
+          .map((l) => l.id)
+          .filter((id) => id.startsWith('nr-custom-layer-'));
+        if (styleLayers.length > 0) {
+          const customHits = map.queryRenderedFeatures(e.point, { layers: styleLayers });
+          if (customHits.length > 0) {
+            const props = (customHits[0].properties ?? {}) as Record<string, unknown>;
+            const firstTitle =
+              props._layer_name || props.name || props.NAME || props.nama || props.title || 'Fitur Layer';
+            const summary = Object.entries(props)
+              .filter(([k, v]) => !k.startsWith('_') && v !== null && v !== undefined && String(v).length > 0)
+              .slice(0, 2)
+              .map(([k, v]) => `${k}: ${String(v)}`)
+              .join(' · ');
+            setInspectedFeature({
+              layerName: 'Custom Layer PostGIS',
+              title: String(firstTitle),
+              subtitle: summary || customHits[0].geometry.type,
+            });
+          }
+        }
       }
 
       onMapClickRef.current(
@@ -545,14 +692,17 @@ export function MapCanvas({
     };
   }, [applyLayerVisibility, syncOverlays]);
 
-  // Switch light / dimmed OSM style only when theme actually changes
+  // Switch between PMTiles vector style and OSM raster fallback when file or theme changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (mountedThemeRef.current === theme) return;
-    mountedThemeRef.current = theme;
-    map.setStyle(buildOsmBasemapStyle(theme));
-  }, [theme]);
+    const targetKey = activePmtiles ? `pmtiles:${activePmtiles.filename}:${theme}` : `osm:${theme}`;
+    if (mountedStyleKeyRef.current === targetKey) return;
+    mountedStyleKeyRef.current = targetKey;
+    map.setStyle(
+      activePmtiles ? buildPmtilesStyle(activePmtiles, theme) : buildOsmBasemapStyle(theme),
+    );
+  }, [activePmtiles, theme]);
 
   // Apply layer toggles cleanly
   useEffect(() => {
@@ -677,16 +827,34 @@ export function MapCanvas({
         </div>
       )}
 
-      {/* Top-Right OSM Basemap & Overlay Controls */}
+      {pmtilesFallbackNotice && (
+        <div className="absolute left-3 top-3 z-20 px-3 py-1.5 bg-amber-50 border border-amber-200 rounded-md text-[11px] text-amber-800 shadow-sm">
+          {pmtilesFallbackNotice}
+        </div>
+      )}
+
+      {/* Top-Right Basemap (PMTiles / OSM) & Overlay Controls */}
       <div className="absolute top-3 right-3 z-10 flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
           onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-          title="Ubah kontras basemap OpenStreetMap"
+          title={
+            activePmtiles
+              ? `Basemap vektor PMTiles: ${activePmtiles.filename}`
+              : 'Basemap fallback OpenStreetMap raster'
+          }
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
         >
           {theme === 'light' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          <span>{theme === 'light' ? 'OSM Standar' : 'OSM Redup'}</span>
+          <span>
+            {activePmtiles
+              ? theme === 'light'
+                ? 'PMTiles Terang'
+                : 'PMTiles Gelap'
+              : theme === 'light'
+                ? 'OSM Standar'
+                : 'OSM Redup'}
+          </span>
         </button>
 
         <div className="relative">
@@ -704,7 +872,7 @@ export function MapCanvas({
           </button>
 
           {showLayerMenu && (
-            <div className="absolute right-0 mt-1.5 w-52 bg-white border border-slate-200 rounded-md shadow-md p-2.5 space-y-2 text-xs text-slate-700">
+            <div className="absolute right-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-md shadow-md p-2.5 space-y-2 text-xs text-slate-700 max-h-80 overflow-y-auto">
               <div className="font-semibold text-slate-900 flex items-center gap-1.5 pb-1 border-b border-slate-100">
                 <MapIcon className="w-3.5 h-3.5 text-blue-600" />
                 <span>Overlay Rute &amp; POI</span>
@@ -742,6 +910,54 @@ export function MapCanvas({
                 />
                 <span>Titik POI Dataset</span>
               </label>
+
+              {customLayers.length > 0 && (
+                <>
+                  <div className="font-semibold text-slate-900 pt-1.5 pb-1 border-t border-slate-100">
+                    Custom Layer PostGIS
+                  </div>
+                  <div className="space-y-1.5">
+                    {customLayers.map((cl) => (
+                      <label key={cl.id} className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={cl.visible}
+                          onChange={(e) => {
+                            const nextVisible = e.target.checked;
+                            setCustomLayers((prev) =>
+                              prev.map((item) =>
+                                item.id === cl.id ? { ...item, visible: nextVisible } : item,
+                              ),
+                            );
+                            customLayersDataRef.current = customLayersDataRef.current.map((entry) =>
+                              entry.layer.id === cl.id
+                                ? { ...entry, layer: { ...entry.layer, visible: nextVisible } }
+                                : entry,
+                            );
+                            if (mapRef.current) syncOverlays(mapRef.current);
+                            if (authToken) {
+                              void fetch(`/api/custom-layers/${encodeURIComponent(cl.id)}`, {
+                                method: 'PATCH',
+                                headers: {
+                                  'Content-Type': 'application/json',
+                                  Authorization: `Bearer ${authToken}`,
+                                },
+                                body: JSON.stringify({ visible: nextVisible }),
+                              });
+                            }
+                          }}
+                          className="rounded border-slate-300"
+                        />
+                        <span
+                          className="w-2.5 h-2.5 rounded-sm shrink-0 border border-slate-300"
+                          style={{ backgroundColor: cl.color }}
+                        />
+                        <span className="truncate flex-1">{cl.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>

@@ -3,18 +3,23 @@ import {
   Database,
   Download,
   FolderSearch,
+  Layers,
   RefreshCw,
+  Server,
   ShieldAlert,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CompileJobStatus,
+  LegacyRoutingTablesStatus,
   LocalPbfFileInfo,
   OsmDatasetMetadata,
+  PmtilesStatus,
   StorageStatus,
   UserRole,
+  ValhallaStatus,
 } from '../types/api';
 
 interface DatasetManagerViewProps {
@@ -30,6 +35,7 @@ interface DatasetManagerViewProps {
   userRole: UserRole;
   onAuthExpired: () => Promise<void>;
   onDatasetsUpdated: () => Promise<void>;
+  onPmtilesChanged?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -69,6 +75,7 @@ export function DatasetManagerView({
   userRole,
   onAuthExpired,
   onDatasetsUpdated,
+  onPmtilesChanged,
 }: DatasetManagerViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [customName, setCustomName] = useState('');
@@ -80,8 +87,112 @@ export function DatasetManagerView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  const [valhallaStatus, setValhallaStatus] = useState<ValhallaStatus | null>(null);
+  const [pmtilesStatus, setPmtilesStatus] = useState<PmtilesStatus | null>(null);
+  const [legacyStatus, setLegacyStatus] = useState<LegacyRoutingTablesStatus | null>(null);
+  const [confirmDropLegacy, setConfirmDropLegacy] = useState(false);
+  const [droppingLegacy, setDroppingLegacy] = useState(false);
+  const [switchingPmtiles, setSwitchingPmtiles] = useState<string | null>(null);
+
   const isAdmin = userRole === 'admin';
   const isPostgres = storageStatus?.storageMode === 'postgres-pgrouting';
+
+  const loadEngineAndPmtiles = useCallback(async () => {
+    try {
+      const headers = { Authorization: `Bearer ${authToken}` };
+      const [engRes, pmRes] = await Promise.all([
+        fetch('/api/engine/status', { headers }),
+        fetch('/api/pmtiles/status'),
+      ]);
+      if (engRes.ok) {
+        const engJson = (await engRes.json()) as { valhalla?: ValhallaStatus };
+        setValhallaStatus(engJson.valhalla ?? null);
+      }
+      if (pmRes.ok) {
+        const pmJson = (await pmRes.json()) as PmtilesStatus;
+        setPmtilesStatus(pmJson);
+      }
+      if (isAdmin) {
+        const legRes = await fetch('/api/admin/legacy-routing-tables', { headers });
+        if (legRes.ok) {
+          setLegacyStatus((await legRes.json()) as LegacyRoutingTablesStatus);
+        }
+      }
+    } catch {
+      // ignore transient status error
+    }
+  }, [authToken, isAdmin]);
+
+  useEffect(() => {
+    void loadEngineAndPmtiles();
+  }, [loadEngineAndPmtiles]);
+
+  const handleSelectPmtiles = async (filename: string | null) => {
+    if (!isAdmin) return;
+    setSwitchingPmtiles(filename ?? '__osm_raster__');
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/pmtiles/select', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ filename }),
+      });
+      if (res.status === 401) {
+        await onAuthExpired();
+        return;
+      }
+      const json = (await res.json()) as PmtilesStatus & { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Gagal mengganti sumber basemap.');
+      setPmtilesStatus(json);
+      onPmtilesChanged?.();
+      setSuccessMsg(
+        json.activeMode === 'pmtiles'
+          ? `Basemap aktif dialihkan ke arsip PMTiles: ${json.activeFile}`
+          : 'Basemap dialihkan ke OpenStreetMap Raster Fallback.',
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSwitchingPmtiles(null);
+    }
+  };
+
+  const handleDropLegacyTables = async () => {
+    if (!isAdmin) return;
+    setDroppingLegacy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/admin/legacy-routing-tables/drop', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.status === 401) {
+        await onAuthExpired();
+        return;
+      }
+      const json = (await res.json()) as {
+        droppedTables?: string[];
+        reclaimedBytes?: number;
+        after?: LegacyRoutingTablesStatus;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error || 'Gagal menghapus tabel routing lama.');
+      setConfirmDropLegacy(false);
+      if (json.after) setLegacyStatus(json.after);
+      setSuccessMsg(
+        `Pembersihan selesai. Tabel dihapus: ${(json.droppedTables ?? []).join(', ') || 'tidak ada'} · Ruang disk dibebaskan: ${formatBytes(json.reclaimedBytes ?? 0)}.`,
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setDroppingLegacy(false);
+    }
+  };
 
   const isCompiling =
     isAdmin &&
@@ -272,29 +383,31 @@ export function DatasetManagerView({
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 pb-6">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              Pengelola Dataset &amp; Mesin Graf (.osm.pbf)
+              Mesin Routing Valhalla &amp; Basemap PMTiles
             </h1>
             <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-              Mendukung file nasional seperti{' '}
-              <code className="text-slate-900 font-medium">indonesia-latest.osm.pbf</code> (1,6 GB)
-              melalui streaming batch 3-pass langsung menuju PostgreSQL + PostGIS + pgRouting (atau
-              fallback indeks disk CSR lokal bila database belum dijalankan).
+              Routing, matrix, isochrones, snap, dan optimasi membaca{' '}
+              <code className="text-slate-900 font-medium">indonesia.osm.pbf</code> langsung via{' '}
+              <strong>Valhalla</strong> tanpa import graf ke PostGIS. Basemap vector tile disajikan
+              dari arsip lokal <code className="text-slate-900 font-medium">.pmtiles</code> dengan
+              fallback raster OSM. PostGIS kini khusus untuk Custom POI &amp; Custom Layer.
             </p>
             <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
               <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
-                <Database className="w-3.5 h-3.5 text-blue-600" />
+                <Server className="w-3.5 h-3.5 text-blue-600" />
                 <span>
-                  Mesin Penyimpanan:{' '}
-                  {isPostgres
-                    ? 'PostgreSQL + PostGIS + pgRouting'
-                    : 'Fallback Indeks Disk CSR Lokal'}
+                  Mesin Routing Aktif:{' '}
+                  {valhallaStatus?.reachable
+                    ? `Valhalla Direct PBF (${valhallaStatus.version ?? 'aktif'})`
+                    : 'Fallback Disk CSR Lokal'}
                 </span>
               </span>
-              {isPostgres && storageStatus?.pgroutingVersion && (
-                <span className="font-mono text-slate-500">
-                  PostGIS {storageStatus.postgisVersion} · pgRouting {storageStatus.pgroutingVersion}
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                <Database className="w-3.5 h-3.5 text-slate-500" />
+                <span>
+                  PostGIS: {storageStatus?.postgisVersion ? `Aktif (v${storageStatus.postgisVersion})` : 'Tidak terhubung'}
                 </span>
-              )}
+              </span>
             </div>
           </div>
 
@@ -333,6 +446,201 @@ export function DatasetManagerView({
           <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-md text-xs text-emerald-800">
             {successMsg}
           </div>
+        )}
+
+        {/* Valhalla Status + PMTiles Archive Manager + Legacy PostGIS Cleanup */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <Server className="w-4 h-4 text-blue-600" />
+                <span>Status Mesin Valhalla (Direct PBF)</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => void loadEngineAndPmtiles()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-slate-600 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Cek</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded">
+                <div className="text-slate-500">Koneksi</div>
+                <div
+                  className={`mt-0.5 font-semibold ${
+                    valhallaStatus?.reachable ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {valhallaStatus?.reachable
+                    ? 'Terhubung (Valhalla)'
+                    : 'Fallback Disk CSR'}
+                </div>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded">
+                <div className="text-slate-500">Latensi Status</div>
+                <div className="mt-0.5 font-semibold font-mono tabular-nums text-slate-900">
+                  {valhallaStatus?.latencyMs !== null && valhallaStatus?.latencyMs !== undefined
+                    ? `${valhallaStatus.latencyMs} ms`
+                    : '—'}
+                </div>
+              </div>
+            </div>
+            <p className="text-xs text-slate-600">
+              {valhallaStatus?.message ||
+                'Memeriksa status Valhalla... Pastikan container valhalla berjalan dan indonesia.osm.pbf ada di ./data/pbf/.'}
+            </p>
+            {valhallaStatus?.url && (
+              <div className="text-[11px] font-mono text-slate-500">
+                VALHALLA_URL: {valhallaStatus.url}
+              </div>
+            )}
+          </section>
+
+          <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <Layers className="w-4 h-4 text-blue-600" />
+                <span>Basemap Vector Tile (.pmtiles)</span>
+              </h2>
+              <span className="text-xs font-mono text-slate-600">
+                Mode: {pmtilesStatus?.activeMode === 'pmtiles' ? 'PMTiles' : 'OSM Raster'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600">
+              Letakkan file arsip peta vektor di{' '}
+              <code className="text-blue-700 font-medium">data/pmtiles/</code>. Jika kosong, peta
+              otomatis memakai raster OpenStreetMap.
+            </p>
+            <div className="space-y-1.5 max-h-36 overflow-y-auto">
+              {(pmtilesStatus?.files ?? []).map((f) => (
+                <div
+                  key={f.filename}
+                  className="flex items-center justify-between gap-2 px-3 py-2 border border-slate-200 rounded text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-medium text-slate-900 truncate">{f.filename}</div>
+                    <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                      {formatBytes(f.sizeBytes)} · z{f.minZoom}-{f.maxZoom} · {f.schemaHint}
+                    </div>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      disabled={switchingPmtiles !== null || f.isActive}
+                      onClick={() => void handleSelectPmtiles(f.filename)}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded whitespace-nowrap cursor-pointer ${
+                        f.isActive
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
+                      }`}
+                    >
+                      {f.isActive ? 'Aktif' : 'Gunakan'}
+                    </button>
+                  )}
+                </div>
+              ))}
+              {isAdmin && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 border border-slate-200 rounded text-xs bg-slate-50">
+                  <div>
+                    <div className="font-medium text-slate-800">OpenStreetMap Raster Fallback</div>
+                    <div className="text-[11px] text-slate-500">tile.openstreetmap.org</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={switchingPmtiles !== null || pmtilesStatus?.activeMode === 'osm-raster'}
+                    onClick={() => void handleSelectPmtiles(null)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded whitespace-nowrap cursor-pointer ${
+                      pmtilesStatus?.activeMode === 'osm-raster'
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {pmtilesStatus?.activeMode === 'osm-raster' ? 'Aktif' : 'Pakai OSM'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+
+        {isAdmin && legacyStatus && (
+          <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Pembersihan Tabel Routing Lama di PostGIS
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Tabel <code className="font-mono">road_nodes</code>,{' '}
+                  <code className="font-mono">road_edges</code>, dan{' '}
+                  <code className="font-mono">locations</code> tidak lagi diperlukan sejak routing
+                  dipindahkan ke Valhalla. Tabel Custom POI &amp; Custom Layer tidak akan tersentuh.
+                </p>
+              </div>
+              {legacyStatus.postgresAvailable && legacyStatus.tables.some((t) => t.exists) && (
+                confirmDropLegacy ? (
+                  <div className="inline-flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={droppingLegacy}
+                      onClick={() => void handleDropLegacyTables()}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md cursor-pointer disabled:opacity-50"
+                    >
+                      {droppingLegacy ? 'Menghapus...' : 'Konfirmasi Hapus & VACUUM'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDropLegacy(false)}
+                      className="px-3 py-1.5 text-xs text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDropLegacy(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-md whitespace-nowrap cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      Hapus Tabel Lama ({formatBytes(legacyStatus.totalSizeBytes)})
+                    </span>
+                  </button>
+                )
+              )}
+            </div>
+
+            {!legacyStatus.postgresAvailable ? (
+              <div className="text-xs text-slate-500">
+                PostgreSQL/PostGIS tidak terhubung pada instance preview ini. Jalankan melalui
+                Docker Compose untuk memeriksa dan membersihkan tabel lama.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                {legacyStatus.tables.map((t) => (
+                  <div
+                    key={t.tableName}
+                    className="p-3 bg-slate-50 border border-slate-200 rounded flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="font-mono font-medium text-slate-900">{t.tableName}</div>
+                      <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                        {t.exists
+                          ? `~${t.estimatedRows.toLocaleString('id-ID')} baris`
+                          : 'Sudah dihapus / tidak ada'}
+                      </div>
+                    </div>
+                    <div className="font-mono tabular-nums text-slate-700 font-semibold">
+                      {t.exists ? formatBytes(t.sizeBytes) : '0 B'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         )}
 
         {/* Active Dataset Summary */}

@@ -1,0 +1,181 @@
+{
+  "logs": [
+    {
+      "id": "myailpnm-31507c26",
+      "timestamp": "2026-12-30T19:15:17.410Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (disk-csr) · Dataset: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
+    },
+    {
+      "id": "myaizxss-b3df027d",
+      "timestamp": "2026-12-30T19:26:21.148Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (disk-csr) · Dataset: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
+    },
+    {
+      "id": "myaj51eh-0683e1b4",
+      "timestamp": "2026-12-30T19:30:19.097Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (disk-csr) · Dataset: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
+    },
+    {
+      "id": "myaj6r65-425fe528",
+      "timestamp": "2026-12-30T19:31:39.149Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (disk-csr) · Dataset: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
+    },
+    {
+      "id": "myaje3qj-a17ce29a",
+      "timestamp": "2026-12-30T19:37:22.027Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (Valhalla/Disk CSR · PostGIS Custom POI & Layer) · Dataset lokal: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "postgisConnected": false,
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
+    },
+    {
+      "id": "myaje8j4-bbfcb11d",
+      "timestamp": "2026-12-30T19:37:28.240Z",
+      "level": "info",
+      "service": "system",
+      "message": "GET /v2/health -> HTTP 200 (OK)",
+      "requestId": "fc6c009b-880",
+      "method": "GET",
+      "path": "/v2/health",
+      "statusCode": 200,
+      "durationMs": 4.58,
+      "actor": "public",
+      "meta": {
+        "category": "health",
+        "endpointKey": "/v2/health"
+      }
+    },
+    {
+      "id": "myaje8js-2f2cd2cc",
+      "timestamp": "2026-12-30T19:37:28.264Z",
+      "level": "info",
+      "service": "spatial",
+      "message": "GET /api/pmtiles/status -> HTTP 200 (OK)",
+      "requestId": "67252845-811",
+      "method": "GET",
+      "path": "/api/pmtiles/status",
+      "statusCode": 200,
+      "durationMs": 4.51,
+      "actor": "public",
+      "meta": {
+        "category": "spatial_api",
+        "endpointKey": "/api/pmtiles/status"
+      }
+    },
+    {
+      "id": "myaje8ke-ed729596",
+      "timestamp": "2026-12-30T19:37:28.286Z",
+      "level": "warn",
+      "service": "spatial",
+      "message": "GET /api/engine/status -> HTTP 401 (Permintaan ditolak / tidak valid)",
+      "requestId": "cf3ee9f5-1f8",
+      "method": "GET",
+      "path": "/api/engine/status",
+      "statusCode": 401,
+      "durationMs": 2.48,
+      "actor": "public",
+      "meta": {
+        "category": "spatial_api",
+        "endpointKey": "/api/engine/status"
+      }
+    },
+    {
+      "id": "myaje8kz-989a1005",
+      "timestamp": "2026-12-30T19:37:28.307Z",
+      "level": "warn",
+      "service": "spatial",
+      "message": "GET /api/custom-layers -> HTTP 401 (Permintaan ditolak / tidak valid)",
+      "requestId": "8ef8566c-904",
+      "method": "GET",
+      "path": "/api/custom-layers",
+      "statusCode": 401,
+      "durationMs": 1.14,
+      "actor": "public",
+      "meta": {
+        "category": "spatial_api",
+        "endpointKey": "/api/custom-layers"
+      }
+    },
+    {
+      "id": "myaje8lj-67e5ee9a",
+      "timestamp": "2026-12-30T19:37:28.327Z",
+      "level": "warn",
+      "service": "spatial",
+      "message": "GET /api/admin/legacy-routing-tables -> HTTP 401 (Permintaan ditolak / tidak valid)",
+      "requestId": "b89d666e-963",
+      "method": "GET",
+      "path": "/api/admin/legacy-routing-tables",
+      "statusCode": 401,
+      "durationMs": 1.16,
+      "actor": "public",
+      "meta": {
+        "category": "spatial_api",
+        "endpointKey": "/api/admin/legacy-routing-tables"
+      }
+    },
+    {
+      "id": "myaje8mk-2cc079f9",
+      "timestamp": "2026-12-30T19:37:28.364Z",
+      "level": "info",
+      "service": "routing",
+      "message": "POST /v2/directions/{profile} -> HTTP 200 (OK)",
+      "requestId": "4f1961e6-c37",
+      "method": "POST",
+      "path": "/v2/directions/driving-car/geojson",
+      "statusCode": 200,
+      "durationMs": 4.97,
+      "actor": "public",
+      "meta": {
+        "category": "routing",
+        "endpointKey": "/v2/directions/{profile}",
+        "cache": "MISS",
+        "timing": {
+          "snapMs": 0.83,
+          "routeMs": 1.25,
+          "assembleMs": 0.28,
+          "edgeCount": 2,
+          "legs": 1,
+          "storageEngine": "disk-csr"
+        }
+      }
+    }
+  ]
+}

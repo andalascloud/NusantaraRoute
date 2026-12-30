@@ -4,6 +4,7 @@ import {
   EyeOff,
   FolderKanban,
   KeyRound,
+  Layers,
   MapPin,
   Plus,
   RotateCcw,
@@ -24,6 +25,7 @@ import type {
 } from '../types/api';
 import { ApiKeysPanel } from './ApiKeysPanel';
 import { ApiStatsPanel } from './ApiStatsPanel';
+import { CustomLayersPanel } from './CustomLayersPanel';
 import { MapCanvas, type MapMarkerInput } from './MapCanvas';
 import { UserManagementPanel } from './UserManagementPanel';
 
@@ -34,9 +36,10 @@ interface SpatialEditorViewProps {
   currentUserId: string;
   onAuthExpired: () => Promise<void>;
   onOverlayChanged: () => void;
+  onCustomLayersChanged?: () => void;
 }
 
-type EditorTab = 'pois' | 'categories' | 'streets' | 'apikeys' | 'users';
+type EditorTab = 'pois' | 'categories' | 'streets' | 'layers' | 'apikeys' | 'users';
 type KindFilter = 'all' | 'custom' | 'override' | 'hidden';
 
 function escapeHtml(text: string): string {
@@ -67,9 +70,11 @@ export function SpatialEditorView({
   currentUserId,
   onAuthExpired,
   onOverlayChanged,
+  onCustomLayersChanged,
 }: SpatialEditorViewProps) {
   const isAdmin = userRole === 'admin';
   const [subTab, setSubTab] = useState<EditorTab>('pois');
+  const [localLayersVersion, setLocalLayersVersion] = useState(0);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [flushingCache, setFlushingCache] = useState(false);
@@ -825,12 +830,13 @@ export function SpatialEditorView({
 
   const visibleTabs = [
     { id: 'pois' as const, label: 'POI', icon: MapPin },
-    { id: 'categories' as const, label: 'Kategori POI', icon: FolderKanban },
-    { id: 'streets' as const, label: 'Nama Jalan', icon: Route },
+    { id: 'categories' as const, label: 'Kategori', icon: FolderKanban },
+    { id: 'streets' as const, label: 'Jalan', icon: Route },
+    { id: 'layers' as const, label: 'Layer', icon: Layers },
     ...(isAdmin
       ? [
-          { id: 'apikeys' as const, label: 'API Key & Cache', icon: KeyRound },
-          { id: 'users' as const, label: 'Pengguna', icon: Users },
+          { id: 'apikeys' as const, label: 'API Key', icon: KeyRound },
+          { id: 'users' as const, label: 'User', icon: Users },
         ]
       : []),
   ];
@@ -878,7 +884,7 @@ export function SpatialEditorView({
         <div className="px-5 pt-3 pb-2 bg-white border-b border-slate-200 shrink-0">
           <div
             className={`grid gap-1 p-1 bg-slate-100 rounded-md ${
-              isAdmin ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-3'
+              isAdmin ? 'grid-cols-3 sm:grid-cols-6' : 'grid-cols-2 sm:grid-cols-4'
             }`}
           >
             {visibleTabs.map((t) => {
@@ -1866,6 +1872,18 @@ export function SpatialEditorView({
             </>
           )}
 
+          {/* ===================== TAB 3B: CUSTOM LAYERS (POSTGIS) ===================== */}
+          {subTab === 'layers' && (
+            <CustomLayersPanel
+              authToken={authToken}
+              onAuthExpired={onAuthExpired}
+              onLayersChanged={() => {
+                setLocalLayersVersion((v) => v + 1);
+                onCustomLayersChanged?.();
+              }}
+            />
+          )}
+
           {/* ===================== TAB 4: API KEYS, CACHE & STATS (Admin) ===================== */}
           {subTab === 'apikeys' && isAdmin && (
             <div className="max-w-6xl mx-auto py-2 space-y-8">
@@ -1905,6 +1923,8 @@ export function SpatialEditorView({
           polygons={[]}
           onMapClick={handleMapClick}
           focusCenter={focusCenter}
+          customLayersVersion={localLayersVersion}
+          authToken={authToken}
           hintText="Klik titik mana saja di peta untuk mengisi koordinat POI atau Nama Jalan (Hijau = POI kustom, Amber = Override OSM, Ungu = Jalan)"
         />
       )}
