@@ -951,17 +951,37 @@ async function startServer() {
     }
   });
 
-  const parseUploadLimitMb = (raw: string | undefined, fallbackMb: number, maxAllowedMb: number): number => {
-    const candidate = raw && raw.trim() ? raw.trim() : process.env.MAX_UPLOAD_MB?.trim();
-    if (!candidate) return fallbackMb;
+  const parsePositiveIntEnv = (
+    raw: string | undefined,
+    fallback: number,
+    maxAllowed: number,
+    globalFallback?: string,
+  ): number => {
+    const candidate = raw && raw.trim() ? raw.trim() : globalFallback?.trim();
+    if (!candidate) return fallback;
     const parsed = Number(candidate);
-    if (!Number.isFinite(parsed) || parsed <= 0) return fallbackMb;
-    return Math.max(1, Math.min(maxAllowedMb, Math.floor(parsed)));
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.max(1, Math.min(maxAllowed, Math.floor(parsed)));
   };
 
-  const pbfMaxMb = parseUploadLimitMb(process.env.UPLOAD_MAX_PBF_MB, 25, 10240);
-  const layerMaxMb = parseUploadLimitMb(process.env.UPLOAD_MAX_LAYER_MB, 25, 512);
-  const uploadLimits = { pbfMaxMb, layerMaxMb };
+  const pbfMaxMb = parsePositiveIntEnv(
+    process.env.UPLOAD_MAX_PBF_MB,
+    25,
+    10240,
+    process.env.MAX_UPLOAD_MB,
+  );
+  const layerMaxMb = parsePositiveIntEnv(
+    process.env.UPLOAD_MAX_LAYER_MB,
+    25,
+    512,
+    process.env.MAX_UPLOAD_MB,
+  );
+  const layerMaxFeatures = parsePositiveIntEnv(
+    process.env.UPLOAD_MAX_LAYER_FEATURES,
+    250_000,
+    1_000_000,
+  );
+  const uploadLimits = { pbfMaxMb, layerMaxMb, layerMaxFeatures };
 
   const upload = multer({
     dest: datasetManager.getTempDir(),
@@ -2011,6 +2031,7 @@ async function startServer() {
         layers,
         storageBackend: datasetManager.getPgPool() ? 'postgis' : 'disk',
         uploadMaxMb: layerMaxMb,
+        uploadMaxFeatures: layerMaxFeatures,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -2026,7 +2047,11 @@ async function startServer() {
           bbox = [parts[0], parts[1], parts[2], parts[3]];
         }
       }
-      const geojson = await customLayerStore.getLayerGeoJson(req.params.id, bbox);
+      const geojson = await customLayerStore.getLayerGeoJson(
+        req.params.id,
+        bbox,
+        layerMaxFeatures,
+      );
       if (!geojson) {
         res.status(404).json({ error: 'Custom layer tidak ditemukan.' });
         return;
@@ -2040,7 +2065,11 @@ async function startServer() {
 
   app.get('/api/custom-layers/:id/export', requireAuth, async (req, res) => {
     try {
-      const geojson = await customLayerStore.getLayerGeoJson(req.params.id);
+      const geojson = await customLayerStore.getLayerGeoJson(
+        req.params.id,
+        undefined,
+        Math.max(layerMaxFeatures, 1_000_000),
+      );
       if (!geojson) {
         res.status(404).json({ error: 'Custom layer tidak ditemukan.' });
         return;
@@ -2078,6 +2107,7 @@ async function startServer() {
         const parsed = await parseCustomLayerFile({
           buffer: file.buffer,
           originalName: file.originalname,
+          maxFeatures: layerMaxFeatures,
         });
         res.json({ preview: parsed.preview });
       } catch (err) {
@@ -2100,6 +2130,7 @@ async function startServer() {
         const parsed = await parseCustomLayerFile({
           buffer: file.buffer,
           originalName: file.originalname,
+          maxFeatures: layerMaxFeatures,
         });
         const name =
           typeof req.body?.name === 'string' && req.body.name.trim().length > 0

@@ -24,6 +24,21 @@ export interface ParsedLayerImportResult {
 export interface ParseLayerOptions {
   buffer: Buffer;
   originalName: string;
+  maxFeatures?: number;
+}
+
+export function getMaxLayerFeaturesLimit(override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.max(1, Math.min(1_000_000, Math.floor(override)));
+  }
+  const raw = process.env.UPLOAD_MAX_LAYER_FEATURES?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(1, Math.min(1_000_000, Math.floor(parsed)));
+    }
+  }
+  return 250_000;
 }
 
 const ALLOWED_GEOMETRY_TYPES = new Set([
@@ -122,11 +137,8 @@ function stripZAndValidateCoords(
     if (!Array.isArray(coords)) return null;
     const out: [number, number][][][] = [];
     for (const poly of coords) {
-      const cleaned = stripZAndValidateCoords('Polygon', poly, { ...bboxAcc });
+      const cleaned = stripZAndValidateCoords('Polygon', poly, bboxAcc);
       if (!cleaned) return null;
-      for (const ring of cleaned as [number, number][][]) {
-        for (const [lon, lat] of ring) touch(lon, lat);
-      }
       out.push(cleaned as [number, number][][]);
     }
     return out.length >= 1 ? out : null;
@@ -176,7 +188,8 @@ function extractRawFeatures(obj: unknown): Array<{ geometry?: unknown; propertie
   if (Array.isArray(obj)) {
     const combined: Array<{ geometry?: unknown; properties?: unknown }> = [];
     for (const item of obj) {
-      combined.push(...extractRawFeatures(item));
+      const sub = extractRawFeatures(item);
+      for (let i = 0; i < sub.length; i++) combined.push(sub[i]);
     }
     return combined;
   }
@@ -216,10 +229,10 @@ export async function parseCustomLayerFile(
     throw new Error('File GeoJSON tidak berisi Feature atau geometri yang valid.');
   }
 
-  const MAX_FEATURES = 25000;
+  const MAX_FEATURES = getMaxLayerFeaturesLimit(options.maxFeatures);
   if (rawFeatures.length > MAX_FEATURES) {
     throw new Error(
-      `Jumlah fitur (${rawFeatures.length.toLocaleString('id-ID')}) melebihi batas impor ${MAX_FEATURES.toLocaleString('id-ID')} fitur per layer.`,
+      `Jumlah fitur (${rawFeatures.length.toLocaleString('id-ID')}) melebihi batas impor ${MAX_FEATURES.toLocaleString('id-ID')} fitur per layer (atur UPLOAD_MAX_LAYER_FEATURES di .env untuk menaikkan batas).`,
     );
   }
 

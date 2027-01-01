@@ -44,6 +44,7 @@ export function CustomLayersPanel({
   const [layers, setLayers] = useState<CustomLayerRecord[]>([]);
   const [storageBackend, setStorageBackend] = useState<'postgis' | 'disk'>('disk');
   const [uploadMaxMb, setUploadMaxMb] = useState(25);
+  const [uploadMaxFeatures, setUploadMaxFeatures] = useState(250_000);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -87,6 +88,7 @@ export function CustomLayersPanel({
         layers?: CustomLayerRecord[];
         storageBackend?: 'postgis' | 'disk';
         uploadMaxMb?: number;
+        uploadMaxFeatures?: number;
         error?: string;
       };
       if (!res.ok) throw new Error(json.error || 'Gagal memuat daftar custom layer.');
@@ -94,6 +96,9 @@ export function CustomLayersPanel({
       setStorageBackend(json.storageBackend === 'postgis' ? 'postgis' : 'disk');
       if (typeof json.uploadMaxMb === 'number' && json.uploadMaxMb > 0) {
         setUploadMaxMb(json.uploadMaxMb);
+      }
+      if (typeof json.uploadMaxFeatures === 'number' && json.uploadMaxFeatures > 0) {
+        setUploadMaxFeatures(json.uploadMaxFeatures);
       }
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -340,7 +345,8 @@ export function CustomLayersPanel({
       >
         <div>
           <label className="block text-xs font-medium text-slate-700 mb-1.5">
-            Pilih File GeoJSON (maks. {uploadMaxMb} MB)
+            Pilih File GeoJSON (maks. {uploadMaxMb} MB · {uploadMaxFeatures.toLocaleString('id-ID')}{' '}
+            fitur)
           </label>
           <input
             ref={fileInputRef}

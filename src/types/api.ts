@@ -490,6 +490,7 @@ export interface LegacyRoutingTablesStatus {
 export interface UploadLimits {
   pbfMaxMb: number;
   layerMaxMb: number;
+  layerMaxFeatures?: number;
 }
 
 export type CustomLayerImportFormat = 'geojson';

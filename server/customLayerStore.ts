@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool } from 'pg';
-import type { ParsedGeometryFeature } from './layerImporter.ts';
+import { getMaxLayerFeaturesLimit, type ParsedGeometryFeature } from './layerImporter.ts';
 import type { CustomLayerImportFormat, CustomLayerRecord } from './types.ts';
 
 const DISK_STORE_PATH = path.resolve(process.cwd(), 'data', 'custom-layers.json');
@@ -214,7 +214,7 @@ class CustomLayerStore {
           ],
         );
 
-        const BATCH_SIZE = 200;
+        const BATCH_SIZE = 500;
         for (let i = 0; i < input.features.length; i += BATCH_SIZE) {
           const chunk = input.features.slice(i, i + BATCH_SIZE);
           const values: unknown[] = [];
@@ -275,6 +275,7 @@ class CustomLayerStore {
   async getLayerGeoJson(
     id: string,
     bbox?: [number, number, number, number],
+    maxFeatures?: number,
   ): Promise<{
     type: 'FeatureCollection';
     layer: CustomLayerRecord;
@@ -282,6 +283,11 @@ class CustomLayerStore {
   } | null> {
     const layer = await this.getLayer(id);
     if (!layer) return null;
+
+    const effectiveLimit =
+      typeof maxFeatures === 'number' && Number.isFinite(maxFeatures) && maxFeatures > 0
+        ? Math.max(1, Math.min(1_000_000, Math.floor(maxFeatures)))
+        : getMaxLayerFeaturesLimit();
 
     if (this.pgPool) {
       let query = `
@@ -294,7 +300,8 @@ class CustomLayerStore {
         query += ` AND geom && ST_MakeEnvelope($2, $3, $4, $5, 4326)`;
         params.push(bbox[0], bbox[1], bbox[2], bbox[3]);
       }
-      query += ` ORDER BY id ASC LIMIT 25000;`;
+      params.push(effectiveLimit);
+      query += ` ORDER BY id ASC LIMIT $${params.length};`;
       const res = await this.pgPool.query<{
         id: string;
         name: string | null;
