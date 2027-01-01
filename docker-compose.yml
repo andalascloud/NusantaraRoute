@@ -79,6 +79,8 @@ services:
       PORT: 3000
       NODE_OPTIONS: "--max-old-space-size=2560"
       PMTILES_FILE: ${PMTILES_FILE:-}
+      UPLOAD_MAX_PBF_MB: ${UPLOAD_MAX_PBF_MB:-25}
+      UPLOAD_MAX_LAYER_MB: ${UPLOAD_MAX_LAYER_MB:-25}
       SQL_HOST: postgis
       SQL_PORT: 5432
       SQL_USER: ${SQL_USER:-nusantara}

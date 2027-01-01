@@ -43,6 +43,7 @@ export function CustomLayersPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [layers, setLayers] = useState<CustomLayerRecord[]>([]);
   const [storageBackend, setStorageBackend] = useState<'postgis' | 'disk'>('disk');
+  const [uploadMaxMb, setUploadMaxMb] = useState(25);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -85,11 +86,15 @@ export function CustomLayersPanel({
       const json = (await res.json()) as {
         layers?: CustomLayerRecord[];
         storageBackend?: 'postgis' | 'disk';
+        uploadMaxMb?: number;
         error?: string;
       };
       if (!res.ok) throw new Error(json.error || 'Gagal memuat daftar custom layer.');
       setLayers(Array.isArray(json.layers) ? json.layers : []);
       setStorageBackend(json.storageBackend === 'postgis' ? 'postgis' : 'disk');
+      if (typeof json.uploadMaxMb === 'number' && json.uploadMaxMb > 0) {
+        setUploadMaxMb(json.uploadMaxMb);
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
@@ -142,9 +147,14 @@ export function CustomLayersPanel({
     setSelectedFile(file);
     setPreview(null);
     setLayerDesc('');
-    if (file) {
-      void requestPreview(file);
+    if (!file) return;
+    if (file.size > uploadMaxMb * 1024 * 1024) {
+      setErrorMsg(
+        `Ukuran file (${(file.size / (1024 * 1024)).toFixed(1)} MB) melebihi batas ${uploadMaxMb} MB. Naikkan UPLOAD_MAX_LAYER_MB di file .env.`,
+      );
+      return;
     }
+    void requestPreview(file);
   };
 
   const handleImportSubmit = async (e: React.FormEvent) => {
@@ -330,7 +340,7 @@ export function CustomLayersPanel({
       >
         <div>
           <label className="block text-xs font-medium text-slate-700 mb-1.5">
-            Pilih File GeoJSON (maks. 25 MB)
+            Pilih File GeoJSON (maks. {uploadMaxMb} MB)
           </label>
           <input
             ref={fileInputRef}

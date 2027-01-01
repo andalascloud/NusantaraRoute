@@ -116,6 +116,103 @@ export function edgeDurationSeconds(
   return edge.distanceMeters / speedMps;
 }
 
+function profileMaskFromProfile(profile: OrsProfile): number {
+  switch (profile) {
+    case 'driving-car':
+      return 1 << 13;
+    case 'driving-hgv':
+      return 1 << 14;
+    case 'cycling-regular':
+      return 1 << 15;
+    case 'foot-walking':
+      return 1 << 16;
+  }
+}
+
+function avoidMaskFromFeatures(avoidFeatures: string[]): number {
+  let mask = 0;
+  for (let i = 0; i < avoidFeatures.length; i++) {
+    const avoid = avoidFeatures[i];
+    if (avoid === 'highways') mask |= 1 << 19;
+    else if (avoid === 'tollways') mask |= 1 << 17;
+  }
+  return mask;
+}
+
+function isRawEdgeAllowed(flags: number, profileMask: number, avoidMask: number): boolean {
+  if ((flags & (1 << 18)) !== 0) return true;
+  if ((flags & profileMask) === 0) return false;
+  return (flags & avoidMask) === 0;
+}
+
+function rawEdgeSpeedKmh(flags: number, profile: OrsProfile): number {
+  const maxSpeedKmh = (flags >>> 5) & 0xff;
+  if ((flags & (1 << 18)) !== 0) {
+    return Math.min(30, Math.max(16, maxSpeedKmh || 22));
+  }
+  switch (profile) {
+    case 'driving-car':
+      return Math.min(95, Math.max(12, maxSpeedKmh * 0.8));
+    case 'driving-hgv':
+      return Math.min(65, Math.max(10, maxSpeedKmh * 0.65));
+    case 'cycling-regular': {
+      const hwCode = flags & 0x1f;
+      if (hwCode === 15) return 19; // cycleway
+      if (hwCode === 11 || hwCode === 12) return 16; // residential, living_street
+      if (hwCode === 16 || hwCode === 14) return 12; // path, track
+      return 15;
+    }
+    case 'foot-walking':
+      return (flags & 0x1f) === 19 ? 3.2 : 5.0; // steps = 19
+  }
+}
+
+function rawEdgeDurationSeconds(distanceMeters: number, flags: number, profile: OrsProfile): number {
+  const speedMps = (rawEdgeSpeedKmh(flags, profile) * 1000) / 3600;
+  return distanceMeters / speedMps;
+}
+
+function rawEdgeWeight(
+  distanceMeters: number,
+  flags: number,
+  profile: OrsProfile,
+  preference: 'fastest' | 'shortest' | 'recommended',
+): number {
+  if (preference === 'shortest') return distanceMeters;
+  const dur = rawEdgeDurationSeconds(distanceMeters, flags, profile);
+  if (preference === 'recommended') {
+    const hwCode = flags & 0x1f;
+    if (profile === 'cycling-regular') {
+      if (hwCode === 2 || hwCode === 4) return dur * 1.35; // trunk, primary
+      if (hwCode === 15) return dur * 0.85; // cycleway
+    } else if (profile === 'foot-walking') {
+      if (hwCode === 18 || hwCode === 17) return dur * 0.88; // pedestrian, footway
+    }
+  }
+  return dur;
+}
+
+function resolveRawGraphPath(
+  graph: RoutingGraphStore,
+  hops: Array<{ from: number; to: number; dist: number }>,
+): GraphEdge[] {
+  const out: GraphEdge[] = new Array(hops.length);
+  for (let i = 0; i < hops.length; i++) {
+    const h = hops[i];
+    const edges = graph.getEdgesSync!(h.from);
+    let chosen = edges[0];
+    for (let j = 0; j < edges.length; j++) {
+      const e = edges[j];
+      if (e.to === h.to) {
+        chosen = e;
+        if (e.distanceMeters === h.dist) break;
+      }
+    }
+    out[i] = chosen;
+  }
+  return out;
+}
+
 export function edgeWeight(
   edge: Pick<GraphEdge, 'distanceMeters' | 'highway' | 'maxSpeedKmh' | 'ferry'>,
   profile: OrsProfile,
@@ -288,10 +385,6 @@ async function aStarOverlay(
   if (!ov) return null;
   if (startOv === endOv) return [];
 
-  const nodes = makeNodeReader(graph);
-  const startNode = await nodes.read(ov.overlayToFull[startOv]);
-  const endNode = await nodes.read(ov.overlayToFull[endOv]);
-
   const maxHeuristicSpeedMps =
     preference === 'shortest'
       ? 1
@@ -300,6 +393,162 @@ async function aStarOverlay(
         : profile === 'cycling-regular'
           ? 20 / 3.6
           : 95 / 3.6;
+
+  // Ultra-fast synchronous CSR path using preloaded Int32 coords + raw edge callbacks
+  if (ov.ovCoordsE7 && ov.forEachOverlayEdgeSync) {
+    const coords = ov.ovCoordsE7;
+    const sLonE7 = coords[startOv * 2];
+    const sLatE7 = coords[startOv * 2 + 1];
+    const eLonE7 = coords[endOv * 2];
+    const eLatE7 = coords[endOv * 2 + 1];
+    const midLatRad = (((sLatE7 + eLatE7) * 0.5) * 1e-7 * Math.PI) / 180;
+    const lonScale = 111319.49 * Math.cos(midLatRad) * 1e-7;
+    const latScale = 111132.95 * 1e-7;
+    const hWeight = preference === 'shortest' ? 1.0 : 1.12;
+    const invSpeed = hWeight / maxHeuristicSpeedMps;
+
+    const hF = (ovIdx: number): number => {
+      const dx = (coords[ovIdx * 2] - eLonE7) * lonScale;
+      const dy = (coords[ovIdx * 2 + 1] - eLatE7) * latScale;
+      return Math.hypot(dx, dy) * invSpeed;
+    };
+    const hB = (ovIdx: number): number => {
+      const dx = (coords[ovIdx * 2] - sLonE7) * lonScale;
+      const dy = (coords[ovIdx * 2 + 1] - sLatE7) * latScale;
+      return Math.hypot(dx, dy) * invSpeed;
+    };
+
+    const profileMask = profileMaskFromProfile(profile);
+    const avoidMask = avoidMaskFromFeatures(avoidFeatures);
+
+    const gF = new Map<number, number>([[startOv, 0]]);
+    const prevF = new Map<number, { fromOv: number; toOv: number; dist: number }>();
+    const closedF = new Set<number>();
+    const pqF = new MinHeap<number>();
+    pqF.push(hF(startOv), startOv);
+
+    const gB = new Map<number, number>([[endOv, 0]]);
+    const nextB = new Map<number, { fromOv: number; toOv: number; dist: number }>();
+    const closedB = new Set<number>();
+    const pqB = new MinHeap<number>();
+    const canBiDir = typeof ov.forEachIncomingOverlayEdgeSync === 'function';
+    if (canBiDir) {
+      pqB.push(hB(endOv), endOv);
+    }
+
+    let bestMu = Infinity;
+    let meetNode = -1;
+
+    while (pqF.size > 0 && (!canBiDir || pqB.size > 0 || meetNode !== -1)) {
+      if (meetNode !== -1) {
+        const topF = pqF.peekKey();
+        const topB = canBiDir ? pqB.peekKey() : Infinity;
+        if (topF >= bestMu && topB >= bestMu) break;
+      }
+
+      const expandForward = !canBiDir || pqB.size === 0 || pqF.peekKey() <= pqB.peekKey();
+      if (expandForward) {
+        const popped = pqF.pop();
+        if (!popped) break;
+        const u = popped.value;
+        if (closedF.has(u)) continue;
+        closedF.add(u);
+
+        const uCost = gF.get(u) ?? Infinity;
+        if (u === endOv && uCost < bestMu) {
+          bestMu = uCost;
+          meetNode = endOv;
+        }
+        if (uCost >= bestMu) continue;
+
+        ov.forEachOverlayEdgeSync(u, (toOv, dist, _nameId, flags) => {
+          if (!isRawEdgeAllowed(flags, profileMask, avoidMask)) return;
+          if (closedF.has(toOv)) return;
+          const tentative = uCost + rawEdgeWeight(dist, flags, profile, preference);
+          if (tentative < (gF.get(toOv) ?? Infinity)) {
+            gF.set(toOv, tentative);
+            prevF.set(toOv, { fromOv: u, toOv, dist });
+            const bCost = gB.get(toOv);
+            if (bCost !== undefined && tentative + bCost < bestMu) {
+              bestMu = tentative + bCost;
+              meetNode = toOv;
+            }
+            pqF.push(tentative + hF(toOv), toOv);
+          }
+        });
+      } else {
+        const popped = pqB.pop();
+        if (!popped) break;
+        const v = popped.value;
+        if (closedB.has(v)) continue;
+        closedB.add(v);
+
+        const vCost = gB.get(v) ?? Infinity;
+        if (v === startOv && vCost < bestMu) {
+          bestMu = vCost;
+          meetNode = startOv;
+        }
+        if (vCost >= bestMu) continue;
+
+        ov.forEachIncomingOverlayEdgeSync!(v, (fromOv, dist, _nameId, flags) => {
+          if (!isRawEdgeAllowed(flags, profileMask, avoidMask)) return;
+          if (closedB.has(fromOv)) return;
+          const tentative = vCost + rawEdgeWeight(dist, flags, profile, preference);
+          if (tentative < (gB.get(fromOv) ?? Infinity)) {
+            gB.set(fromOv, tentative);
+            nextB.set(fromOv, { fromOv, toOv: v, dist });
+            const fCost = gF.get(fromOv);
+            if (fCost !== undefined && fCost + tentative < bestMu) {
+              bestMu = fCost + tentative;
+              meetNode = fromOv;
+            }
+            pqB.push(tentative + hB(fromOv), fromOv);
+          }
+        });
+      }
+    }
+
+    if (meetNode === -1) return null;
+
+    const hopHops: Array<{ fromOv: number; toOv: number; dist: number }> = [];
+    let currF = meetNode;
+    while (currF !== startOv) {
+      const h = prevF.get(currF);
+      if (!h) break;
+      hopHops.push(h);
+      currF = h.fromOv;
+    }
+    hopHops.reverse();
+
+    let currB = meetNode;
+    while (currB !== endOv) {
+      const h = nextB.get(currB);
+      if (!h) break;
+      hopHops.push(h);
+      currB = h.toOv;
+    }
+
+    const out: OverlayEdge[] = new Array(hopHops.length);
+    for (let i = 0; i < hopHops.length; i++) {
+      const h = hopHops[i];
+      const candidates = ov.getOverlayEdges(h.fromOv);
+      let chosen = candidates[0];
+      for (let j = 0; j < candidates.length; j++) {
+        const c = candidates[j];
+        if (c.toOverlay === h.toOv) {
+          chosen = c;
+          if (c.distanceMeters === h.dist) break;
+        }
+      }
+      out[i] = chosen;
+    }
+    return out;
+  }
+
+  // Fallback path for non-CSR / legacy v1 overlay graphs
+  const nodes = makeNodeReader(graph);
+  const startNode = await nodes.read(ov.overlayToFull[startOv]);
+  const endNode = await nodes.read(ov.overlayToFull[endOv]);
 
   const hForward = async (ovIdx: number): Promise<number> => {
     const fullId = ov.overlayToFull[ovIdx];
@@ -445,7 +694,7 @@ async function findNearestOverlayPortal(
   preference: 'fastest' | 'shortest' | 'recommended',
   avoidFeatures: string[],
   reverseMode: boolean,
-  maxExpansions = 8000,
+  maxExpansions = 25000,
 ): Promise<{ portalOverlayIdx: number; path: GraphEdge[] } | null> {
   const ov = graph.getOverlay();
   if (!ov) return null;
@@ -453,6 +702,75 @@ async function findNearestOverlayPortal(
   const existingOv = ov.findOverlayIndex(startIdx);
   if (existingOv !== -1) {
     return { portalOverlayIdx: existingOv, path: [] };
+  }
+
+  // Synchronous zero-alloc raw CSR fast path
+  if (typeof graph.forEachRawEdgeSync === 'function' && typeof graph.getEdgesSync === 'function') {
+    const profileMask = profileMaskFromProfile(profile);
+    const avoidMask = avoidMaskFromFeatures(avoidFeatures);
+    const dist = new Map<number, number>([[startIdx, 0]]);
+    const prevHop = new Map<number, { from: number; to: number; dist: number }>();
+    const visited = new Set<number>();
+    const pq = new MinHeap<number>();
+    pq.push(0, startIdx);
+
+    let expansions = 0;
+    while (pq.size > 0 && expansions < maxExpansions) {
+      const popped = pq.pop();
+      if (!popped) break;
+      const u = popped.value;
+      if (visited.has(u)) continue;
+      visited.add(u);
+      expansions++;
+
+      const ovIdx = ov.findOverlayIndex(u);
+      if (ovIdx !== -1) {
+        const hops: Array<{ from: number; to: number; dist: number }> = [];
+        let curr = u;
+        while (curr !== startIdx) {
+          const h = prevHop.get(curr);
+          if (!h) break;
+          hops.push(h);
+          curr = reverseMode ? h.to : h.from;
+        }
+        if (!reverseMode) hops.reverse();
+        return { portalOverlayIdx: ovIdx, path: resolveRawGraphPath(graph, hops) };
+      }
+
+      const uCost = dist.get(u) ?? Infinity;
+      graph.forEachRawEdgeSync(u, (nbr, eDist, _nameId, flags) => {
+        if (visited.has(nbr)) return;
+        if (reverseMode) {
+          let bestDist = -1;
+          let bestWeight = Infinity;
+          graph.forEachRawEdgeSync!(nbr, (reTo, reDist, _reNameId, reFlags) => {
+            if (reTo === u && isRawEdgeAllowed(reFlags, profileMask, avoidMask)) {
+              const w = rawEdgeWeight(reDist, reFlags, profile, preference);
+              if (w < bestWeight) {
+                bestWeight = w;
+                bestDist = reDist;
+              }
+            }
+          });
+          if (bestDist === -1) return;
+          const nextCost = uCost + bestWeight;
+          if (nextCost < (dist.get(nbr) ?? Infinity)) {
+            dist.set(nbr, nextCost);
+            prevHop.set(nbr, { from: nbr, to: u, dist: bestDist });
+            pq.push(nextCost, nbr);
+          }
+        } else {
+          if (!isRawEdgeAllowed(flags, profileMask, avoidMask)) return;
+          const nextCost = uCost + rawEdgeWeight(eDist, flags, profile, preference);
+          if (nextCost < (dist.get(nbr) ?? Infinity)) {
+            dist.set(nbr, nextCost);
+            prevHop.set(nbr, { from: u, to: nbr, dist: eDist });
+            pq.push(nextCost, nbr);
+          }
+        }
+      });
+    }
+    return null;
   }
 
   const dist = new Map<number, number>([[startIdx, 0]]);
@@ -525,7 +843,7 @@ async function findNearestOverlayPortal(
 
 /**
  * Full-graph Bi-Directional A* using sparse Maps (zero O(V) allocation -> safe on 45M+ national nodes).
- * Uses synchronous CSR accessors when supported to eliminate Promise microtask overhead.
+ * Uses synchronous raw CSR accessors when supported to eliminate Promise microtasks and JS object churn.
  */
 async function aStarFullGraph(
   graph: RoutingGraphStore,
@@ -538,12 +856,6 @@ async function aStarFullGraph(
 ): Promise<GraphEdge[] | null> {
   if (startIdx === endIdx) return [];
 
-  const hasSyncNode = typeof graph.getNodeSync === 'function';
-  const hasSyncEdge = typeof graph.getEdgesSync === 'function';
-  const nodes = makeNodeReader(graph);
-
-  const startNode = await nodes.read(startIdx);
-  const endNode = await nodes.read(endIdx);
   const maxHeuristicSpeedMps =
     preference === 'shortest'
       ? 1
@@ -552,6 +864,160 @@ async function aStarFullGraph(
         : profile === 'cycling-regular'
           ? 20 / 3.6
           : 95 / 3.6;
+
+  // Synchronous zero-alloc raw CSR fast path
+  if (
+    typeof graph.getNodeCoordsE7Sync === 'function' &&
+    typeof graph.forEachRawEdgeSync === 'function' &&
+    typeof graph.getEdgesSync === 'function'
+  ) {
+    const [sLonE7, sLatE7] = graph.getNodeCoordsE7Sync(startIdx);
+    const [eLonE7, eLatE7] = graph.getNodeCoordsE7Sync(endIdx);
+    const midLatRad = (((sLatE7 + eLatE7) * 0.5) * 1e-7 * Math.PI) / 180;
+    const lonScale = 111319.49 * Math.cos(midLatRad) * 1e-7;
+    const latScale = 111132.95 * 1e-7;
+    const invSpeed = 1 / maxHeuristicSpeedMps;
+
+    const hF = (idx: number): number => {
+      const [lonE7, latE7] = graph.getNodeCoordsE7Sync!(idx);
+      return Math.hypot((lonE7 - eLonE7) * lonScale, (latE7 - eLatE7) * latScale) * invSpeed;
+    };
+    const hB = (idx: number): number => {
+      const [lonE7, latE7] = graph.getNodeCoordsE7Sync!(idx);
+      return Math.hypot((lonE7 - sLonE7) * lonScale, (latE7 - sLatE7) * latScale) * invSpeed;
+    };
+
+    const profileMask = profileMaskFromProfile(profile);
+    const avoidMask = avoidMaskFromFeatures(avoidFeatures);
+
+    const gF = new Map<number, number>([[startIdx, 0]]);
+    const prevF = new Map<number, { from: number; to: number; dist: number }>();
+    const closedF = new Set<number>();
+    const pqF = new MinHeap<number>();
+    pqF.push(hF(startIdx), startIdx);
+
+    const gB = new Map<number, number>([[endIdx, 0]]);
+    const nextB = new Map<number, { from: number; to: number; dist: number }>();
+    const closedB = new Set<number>();
+    const pqB = new MinHeap<number>();
+    pqB.push(hB(endIdx), endIdx);
+
+    let bestMu = Infinity;
+    let meetNode = -1;
+    let expansions = 0;
+
+    while (pqF.size > 0 && expansions < maxExpansions) {
+      if (meetNode !== -1) {
+        const topF = pqF.peekKey();
+        const topB = pqB.size > 0 ? pqB.peekKey() : Infinity;
+        if (topF >= bestMu && topB >= bestMu) break;
+      }
+
+      const expandForward = pqB.size === 0 || pqF.peekKey() <= pqB.peekKey();
+      if (expandForward) {
+        const popped = pqF.pop();
+        if (!popped) break;
+        const u = popped.value;
+        if (closedF.has(u)) continue;
+        closedF.add(u);
+        expansions++;
+
+        const uCost = gF.get(u) ?? Infinity;
+        if (u === endIdx && uCost < bestMu) {
+          bestMu = uCost;
+          meetNode = endIdx;
+        }
+        if (uCost >= bestMu) continue;
+
+        graph.forEachRawEdgeSync(u, (to, dist, _nameId, flags) => {
+          if (!isRawEdgeAllowed(flags, profileMask, avoidMask)) return;
+          if (closedF.has(to)) return;
+          const tentative = uCost + rawEdgeWeight(dist, flags, profile, preference);
+          if (tentative < (gF.get(to) ?? Infinity)) {
+            gF.set(to, tentative);
+            prevF.set(to, { from: u, to, dist });
+            const bCost = gB.get(to);
+            if (bCost !== undefined && tentative + bCost < bestMu) {
+              bestMu = tentative + bCost;
+              meetNode = to;
+            }
+            pqF.push(tentative + hF(to), to);
+          }
+        });
+      } else {
+        const popped = pqB.pop();
+        if (!popped) break;
+        const v = popped.value;
+        if (closedB.has(v)) continue;
+        closedB.add(v);
+        expansions++;
+
+        const vCost = gB.get(v) ?? Infinity;
+        if (v === startIdx && vCost < bestMu) {
+          bestMu = vCost;
+          meetNode = startIdx;
+        }
+        if (vCost >= bestMu) continue;
+
+        graph.forEachRawEdgeSync(v, (nbr) => {
+          if (closedB.has(nbr)) return;
+          let bestDist = -1;
+          let bestWeight = Infinity;
+          graph.forEachRawEdgeSync!(nbr, (reTo, reDist, _reNameId, reFlags) => {
+            if (reTo === v && isRawEdgeAllowed(reFlags, profileMask, avoidMask)) {
+              const w = rawEdgeWeight(reDist, reFlags, profile, preference);
+              if (w < bestWeight) {
+                bestWeight = w;
+                bestDist = reDist;
+              }
+            }
+          });
+          if (bestDist === -1) return;
+
+          const tentative = vCost + bestWeight;
+          if (tentative < (gB.get(nbr) ?? Infinity)) {
+            gB.set(nbr, tentative);
+            nextB.set(nbr, { from: nbr, to: v, dist: bestDist });
+            const fCost = gF.get(nbr);
+            if (fCost !== undefined && fCost + tentative < bestMu) {
+              bestMu = fCost + tentative;
+              meetNode = nbr;
+            }
+            pqB.push(tentative + hB(nbr), nbr);
+          }
+        });
+      }
+    }
+
+    if (meetNode === -1) return null;
+
+    const hops: Array<{ from: number; to: number; dist: number }> = [];
+    let currF = meetNode;
+    while (currF !== startIdx) {
+      const h = prevF.get(currF);
+      if (!h) break;
+      hops.push(h);
+      currF = h.from;
+    }
+    hops.reverse();
+
+    let currB = meetNode;
+    while (currB !== endIdx) {
+      const h = nextB.get(currB);
+      if (!h) break;
+      hops.push(h);
+      currB = h.to;
+    }
+
+    return resolveRawGraphPath(graph, hops);
+  }
+
+  const hasSyncNode = typeof graph.getNodeSync === 'function';
+  const hasSyncEdge = typeof graph.getEdgesSync === 'function';
+  const nodes = makeNodeReader(graph);
+
+  const startNode = await nodes.read(startIdx);
+  const endNode = await nodes.read(endIdx);
 
   const hF = async (idx: number): Promise<number> => {
     const n = hasSyncNode ? graph.getNodeSync!(idx) : await nodes.read(idx);
@@ -1195,7 +1661,9 @@ export async function computeMatrix(
     );
   } else if (maxSpanMeters < 20000) {
     // Fast bounded 1-to-Many Dijkstra with sparse Maps on local Disk CSR (sync when supported)
+    const hasRawSync = typeof graph.forEachRawEdgeSync === 'function';
     const hasSyncEdge = typeof graph.getEdgesSync === 'function';
+    const profileMask = profileMaskFromProfile(profile);
     const destNodeSet = new Set(destIndices.map((i) => snapped[i].nodeIndex));
     const cache = new Map<
       number,
@@ -1231,15 +1699,27 @@ export async function computeMatrix(
 
         const uDur = durations.get(u) ?? Infinity;
         const uDist = distances.get(u) ?? Infinity;
-        const edges = hasSyncEdge ? graph.getEdgesSync!(u) : await graph.getEdges(u);
-        for (let i = 0; i < edges.length; i++) {
-          const e = edges[i];
-          if (!isEdgeAllowed(e, profile)) continue;
-          const altDur = uDur + edgeDurationSeconds(e, profile);
-          if (altDur < (durations.get(e.to) ?? Infinity)) {
-            durations.set(e.to, altDur);
-            distances.set(e.to, uDist + e.distanceMeters);
-            pq.push(altDur, e.to);
+        if (hasRawSync) {
+          graph.forEachRawEdgeSync!(u, (to, dist, _nameId, flags) => {
+            if (!isRawEdgeAllowed(flags, profileMask, 0)) return;
+            const altDur = uDur + rawEdgeDurationSeconds(dist, flags, profile);
+            if (altDur < (durations.get(to) ?? Infinity)) {
+              durations.set(to, altDur);
+              distances.set(to, uDist + dist);
+              pq.push(altDur, to);
+            }
+          });
+        } else {
+          const edges = hasSyncEdge ? graph.getEdgesSync!(u) : await graph.getEdges(u);
+          for (let i = 0; i < edges.length; i++) {
+            const e = edges[i];
+            if (!isEdgeAllowed(e, profile)) continue;
+            const altDur = uDur + edgeDurationSeconds(e, profile);
+            if (altDur < (durations.get(e.to) ?? Infinity)) {
+              durations.set(e.to, altDur);
+              distances.set(e.to, uDist + e.distanceMeters);
+              pq.push(altDur, e.to);
+            }
           }
         }
       }
@@ -1319,6 +1799,8 @@ export async function computeMatrix(
     >();
 
     if (ov && destOvTargets.size > 0) {
+      const hasOvSync = typeof ov.forEachOverlayEdgeSync === 'function';
+      const profileMask = profileMaskFromProfile(profile);
       for (const sPortal of srcPortals.values()) {
         if (!sPortal) continue;
         const startOv = sPortal.portalOverlayIdx;
@@ -1345,15 +1827,27 @@ export async function computeMatrix(
 
           const uDur = durations.get(u) ?? Infinity;
           const uDist = distances.get(u) ?? Infinity;
-          const edges = ov.getOverlayEdges(u);
-          for (let i = 0; i < edges.length; i++) {
-            const e = edges[i];
-            if (!isEdgeAllowed(e, profile)) continue;
-            const altDur = uDur + edgeDurationSeconds(e, profile);
-            if (altDur < (durations.get(e.toOverlay) ?? Infinity)) {
-              durations.set(e.toOverlay, altDur);
-              distances.set(e.toOverlay, uDist + e.distanceMeters);
-              pq.push(altDur, e.toOverlay);
+          if (hasOvSync) {
+            ov.forEachOverlayEdgeSync!(u, (toOv, dist, _nameId, flags) => {
+              if (!isRawEdgeAllowed(flags, profileMask, 0)) return;
+              const altDur = uDur + rawEdgeDurationSeconds(dist, flags, profile);
+              if (altDur < (durations.get(toOv) ?? Infinity)) {
+                durations.set(toOv, altDur);
+                distances.set(toOv, uDist + dist);
+                pq.push(altDur, toOv);
+              }
+            });
+          } else {
+            const edges = ov.getOverlayEdges(u);
+            for (let i = 0; i < edges.length; i++) {
+              const e = edges[i];
+              if (!isEdgeAllowed(e, profile)) continue;
+              const altDur = uDur + edgeDurationSeconds(e, profile);
+              if (altDur < (durations.get(e.toOverlay) ?? Infinity)) {
+                durations.set(e.toOverlay, altDur);
+                distances.set(e.toOverlay, uDist + e.distanceMeters);
+                pq.push(altDur, e.toOverlay);
+              }
             }
           }
         }

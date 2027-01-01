@@ -12,6 +12,7 @@ import { buildLocationDiskIndexes } from './locIndex.ts';
 
 const EARTH_RADIUS_M = 6371000;
 export const OVERLAY_V2_MAGIC = 0x32564f00;
+export const OVERLAY_REV_V2_MAGIC = 0x32525600;
 
 export function haversineMeters(
   lon1: number,
@@ -347,6 +348,286 @@ function appendFileChunked(destFd: number, srcPath: string, chunkBytes = 4 * 102
     }
   } finally {
     fs.closeSync(srcFd);
+  }
+}
+
+function writeTypedArraySyncChunked(fd: number, arr: ArrayBufferView): void {
+  const view = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+  const CHUNK = 16 * 1024 * 1024;
+  for (let off = 0; off < view.byteLength; off += CHUNK) {
+    const len = Math.min(CHUNK, view.byteLength - off);
+    fs.writeSync(fd, view, off, len);
+  }
+}
+
+/**
+ * Builds persistent reverse CSR file overlay_rev.bin from CSR v2 overlay.bin using sequential
+ * streaming I/O so bi-directional overlay routing never stalls scanning 4KB LRU pages.
+ */
+export function buildOverlayReverseIndexFileSync(indexDir: string): string | null {
+  const ovPath = path.join(indexDir, 'overlay.bin');
+  const revPath = path.join(indexDir, 'overlay_rev.bin');
+  if (!fs.existsSync(ovPath)) return null;
+
+  let ovFd = -1;
+  try {
+    const stat = fs.statSync(ovPath);
+    if (stat.size < 16) return null;
+    ovFd = fs.openSync(ovPath, 'r');
+    const head = Buffer.allocUnsafe(16);
+    if (fs.readSync(ovFd, head, 0, 16, 0) < 16) return null;
+    if (head.readUInt32LE(0) !== OVERLAY_V2_MAGIC || head.readUInt32LE(4) !== 2) {
+      return null;
+    }
+
+    const ovNodeCount = head.readUInt32LE(8);
+    const ovEdgeCount = head.readUInt32LE(12);
+
+    if (fs.existsSync(revPath)) {
+      let existingFd = -1;
+      try {
+        existingFd = fs.openSync(revPath, 'r');
+        const rHead = Buffer.allocUnsafe(16);
+        if (
+          fs.readSync(existingFd, rHead, 0, 16, 0) === 16 &&
+          rHead.readUInt32LE(0) === OVERLAY_REV_V2_MAGIC &&
+          rHead.readUInt32LE(4) === 2 &&
+          rHead.readUInt32LE(8) === ovNodeCount &&
+          rHead.readUInt32LE(12) === ovEdgeCount
+        ) {
+          return revPath;
+        }
+      } finally {
+        if (existingFd !== -1) fs.closeSync(existingFd);
+      }
+    }
+
+    const offsetsStart = 16 + ovNodeCount * 4;
+    const edgesStart = offsetsStart + (ovNodeCount + 1) * 4;
+    const ovAdjOffsets = new Uint32Array(ovNodeCount + 1);
+    const offBytes = (ovNodeCount + 1) * 4;
+    const offView = new Uint8Array(ovAdjOffsets.buffer);
+    let offRead = 0;
+    while (offRead < offBytes) {
+      const n = fs.readSync(ovFd, offView, offRead, offBytes - offRead, offsetsStart + offRead);
+      if (n <= 0) break;
+      offRead += n;
+    }
+
+    const inCounts = new Uint32Array(ovNodeCount);
+    const readBuf = Buffer.allocUnsafe(4 * 1024 * 1024);
+    let edgeBytePos = edgesStart;
+    let remainingEdges = ovEdgeCount;
+    let carryBytes = 0;
+    while (remainingEdges > 0) {
+      const maxRead = Math.min(readBuf.length - carryBytes, remainingEdges * 16 - carryBytes);
+      if (maxRead <= 0) break;
+      const n = fs.readSync(ovFd, readBuf, carryBytes, maxRead, edgeBytePos);
+      if (n <= 0) break;
+      edgeBytePos += n;
+      const total = carryBytes + n;
+      const fullRecords = Math.floor(total / 16);
+      for (let i = 0; i < fullRecords; i++) {
+        const toOv = readBuf.readUInt32LE(i * 16);
+        if (toOv < ovNodeCount) inCounts[toOv]++;
+      }
+      remainingEdges -= fullRecords;
+      const consumed = fullRecords * 16;
+      carryBytes = total - consumed;
+      if (carryBytes > 0) {
+        readBuf.copy(readBuf, 0, consumed, total);
+      }
+    }
+
+    const revOffsets = new Uint32Array(ovNodeCount + 1);
+    for (let i = 0; i < ovNodeCount; i++) {
+      revOffsets[i + 1] = revOffsets[i] + inCounts[i];
+    }
+
+    const revTmpPath = path.join(indexDir, `overlay_rev.tmp.${process.pid}`);
+    const revHeader = Buffer.allocUnsafe(16);
+    revHeader.writeUInt32LE(OVERLAY_REV_V2_MAGIC, 0);
+    revHeader.writeUInt32LE(2, 4);
+    revHeader.writeUInt32LE(ovNodeCount, 8);
+    revHeader.writeUInt32LE(ovEdgeCount, 12);
+
+    if (ovEdgeCount === 0) {
+      const outFd = fs.openSync(revTmpPath, 'w');
+      try {
+        fs.writeSync(outFd, revHeader);
+        writeTypedArraySyncChunked(outFd, revOffsets);
+      } finally {
+        fs.closeSync(outFd);
+      }
+      fs.renameSync(revTmpPath, revPath);
+      return revPath;
+    }
+
+    if (ovEdgeCount <= 4_000_000) {
+      const revEdges = new Uint32Array(ovEdgeCount * 4);
+      const cursor = new Uint32Array(revOffsets);
+
+      let curU = 0;
+      let curE = 0;
+      let pos = edgesStart;
+      let rem = ovEdgeCount;
+      let carry = 0;
+      while (rem > 0) {
+        const maxR = Math.min(readBuf.length - carry, rem * 16 - carry);
+        if (maxR <= 0) break;
+        const n = fs.readSync(ovFd, readBuf, carry, maxR, pos);
+        if (n <= 0) break;
+        pos += n;
+        const total = carry + n;
+        const recs = Math.floor(total / 16);
+        for (let i = 0; i < recs; i++) {
+          while (curU < ovNodeCount && curE >= ovAdjOffsets[curU + 1]) curU++;
+          const base = i * 16;
+          const toOv = readBuf.readUInt32LE(base);
+          const dist = readBuf.readUInt32LE(base + 4);
+          const nameId = readBuf.readUInt32LE(base + 8);
+          const flags = readBuf.readUInt32LE(base + 12);
+          if (toOv < ovNodeCount) {
+            const slot = cursor[toOv]++ * 4;
+            revEdges[slot] = curU;
+            revEdges[slot + 1] = dist;
+            revEdges[slot + 2] = nameId;
+            revEdges[slot + 3] = flags;
+          }
+          curE++;
+        }
+        rem -= recs;
+        const consumed = recs * 16;
+        carry = total - consumed;
+        if (carry > 0) readBuf.copy(readBuf, 0, consumed, total);
+      }
+
+      const outFd = fs.openSync(revTmpPath, 'w');
+      try {
+        fs.writeSync(outFd, revHeader);
+        writeTypedArraySyncChunked(outFd, revOffsets);
+        writeTypedArraySyncChunked(outFd, revEdges);
+      } finally {
+        fs.closeSync(outFd);
+      }
+      fs.renameSync(revTmpPath, revPath);
+      return revPath;
+    }
+
+    // Partitioned streaming reverse build for huge national overlays (>4M edges)
+    const PARTS = 8;
+    const partStride = Math.max(1, Math.ceil(ovNodeCount / PARTS));
+    const partPaths = Array.from({ length: PARTS }, (_, p) =>
+      path.join(indexDir, `ov_rev_p${p}.${process.pid}.tmp`),
+    );
+    const writers = partPaths.map((p) => new BufferedFileWriter(p, 256 * 1024));
+    const tmpEdge = Buffer.allocUnsafe(20);
+    try {
+      let curU = 0;
+      let curE = 0;
+      let pos = edgesStart;
+      let rem = ovEdgeCount;
+      let carry = 0;
+      while (rem > 0) {
+        const maxR = Math.min(readBuf.length - carry, rem * 16 - carry);
+        if (maxR <= 0) break;
+        const n = fs.readSync(ovFd, readBuf, carry, maxR, pos);
+        if (n <= 0) break;
+        pos += n;
+        const total = carry + n;
+        const recs = Math.floor(total / 16);
+        for (let i = 0; i < recs; i++) {
+          while (curU < ovNodeCount && curE >= ovAdjOffsets[curU + 1]) curU++;
+          const base = i * 16;
+          const toOv = readBuf.readUInt32LE(base);
+          if (toOv < ovNodeCount) {
+            const partIdx = Math.min(PARTS - 1, Math.floor(toOv / partStride));
+            tmpEdge.writeUInt32LE(toOv, 0);
+            tmpEdge.writeUInt32LE(curU, 4);
+            tmpEdge.writeUInt32LE(readBuf.readUInt32LE(base + 4), 8);
+            tmpEdge.writeUInt32LE(readBuf.readUInt32LE(base + 8), 12);
+            tmpEdge.writeUInt32LE(readBuf.readUInt32LE(base + 12), 16);
+            writers[partIdx].write(tmpEdge);
+          }
+          curE++;
+        }
+        rem -= recs;
+        const consumed = recs * 16;
+        carry = total - consumed;
+        if (carry > 0) readBuf.copy(readBuf, 0, consumed, total);
+      }
+      for (const w of writers) w.close();
+
+      const outFd = fs.openSync(revTmpPath, 'w');
+      try {
+        fs.writeSync(outFd, revHeader);
+        writeTypedArraySyncChunked(outFd, revOffsets);
+
+        for (let p = 0; p < PARTS; p++) {
+          const nodeStart = p * partStride;
+          const nodeEnd = Math.min(ovNodeCount, nodeStart + partStride);
+          if (nodeStart < nodeEnd) {
+            const baseOff = revOffsets[nodeStart];
+            const partEdgeCnt = revOffsets[nodeEnd] - baseOff;
+            if (partEdgeCnt > 0) {
+              const partArr = new Uint32Array(partEdgeCnt * 4);
+              const cursor = new Uint32Array(nodeEnd - nodeStart);
+              for (let n = nodeStart; n < nodeEnd; n++) {
+                cursor[n - nodeStart] = revOffsets[n] - baseOff;
+              }
+              const pReader = new ChunkedBinaryReader(partPaths[p], 4 * 1024 * 1024);
+              try {
+                while (pReader.ensure(20)) {
+                  const o = pReader.offset;
+                  const toOv = pReader.buffer.readUInt32LE(o);
+                  const fromOv = pReader.buffer.readUInt32LE(o + 4);
+                  const dist = pReader.buffer.readUInt32LE(o + 8);
+                  const nameId = pReader.buffer.readUInt32LE(o + 12);
+                  const flags = pReader.buffer.readUInt32LE(o + 16);
+                  pReader.advance(20);
+                  const slot = cursor[toOv - nodeStart]++ * 4;
+                  partArr[slot] = fromOv;
+                  partArr[slot + 1] = dist;
+                  partArr[slot + 2] = nameId;
+                  partArr[slot + 3] = flags;
+                }
+              } finally {
+                pReader.close();
+              }
+              writeTypedArraySyncChunked(outFd, partArr);
+            }
+          }
+          try {
+            fs.unlinkSync(partPaths[p]);
+          } catch {
+            // ignore
+          }
+        }
+      } finally {
+        fs.closeSync(outFd);
+      }
+      fs.renameSync(revTmpPath, revPath);
+      return revPath;
+    } finally {
+      for (const w of writers) w.close();
+      for (const p of partPaths) {
+        try {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    if (ovFd !== -1) {
+      try {
+        fs.closeSync(ovFd);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
@@ -1794,6 +2075,7 @@ export async function compileOsmPbfToDiskIndex(options: {
       fs.closeSync(ovFinalFd);
     }
     await fs.promises.unlink(ovEdgesTmpPath).catch(() => undefined);
+    buildOverlayReverseIndexFileSync(indexDir);
 
     report({
       phase: 'pass3_csr',

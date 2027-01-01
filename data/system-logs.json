@@ -176,6 +176,34 @@
           "storageEngine": "disk-csr"
         }
       }
+    },
+    {
+      "id": "mycrj702-27f79715",
+      "timestamp": "2027-01-01T09:00:48.819Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (Disk CSR Fast Engine · PostGIS Custom POI & Layer GeoJSON) · Dataset lokal: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "postgisConnected": false,
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
+    },
+    {
+      "id": "mycrq0tz-fe1cd4b9",
+      "timestamp": "2027-01-01T09:06:07.415Z",
+      "level": "info",
+      "service": "system",
+      "message": "Mesin NusantaraRoute aktif (Disk CSR Fast Engine · PostGIS Custom POI & Layer GeoJSON) · Dataset lokal: Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)",
+      "meta": {
+        "storageMode": "disk-csr",
+        "postgisConnected": false,
+        "activeDatasetId": "nusantara-lintas-pulau-sample",
+        "routableNodes": 153,
+        "routableEdges": 453
+      }
     }
   ]
 }

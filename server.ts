@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -950,10 +951,22 @@ async function startServer() {
     }
   });
 
+  const parseUploadLimitMb = (raw: string | undefined, fallbackMb: number, maxAllowedMb: number): number => {
+    const candidate = raw && raw.trim() ? raw.trim() : process.env.MAX_UPLOAD_MB?.trim();
+    if (!candidate) return fallbackMb;
+    const parsed = Number(candidate);
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallbackMb;
+    return Math.max(1, Math.min(maxAllowedMb, Math.floor(parsed)));
+  };
+
+  const pbfMaxMb = parseUploadLimitMb(process.env.UPLOAD_MAX_PBF_MB, 25, 10240);
+  const layerMaxMb = parseUploadLimitMb(process.env.UPLOAD_MAX_LAYER_MB, 25, 512);
+  const uploadLimits = { pbfMaxMb, layerMaxMb };
+
   const upload = multer({
     dest: datasetManager.getTempDir(),
     limits: {
-      fileSize: 25 * 1024 * 1024, // 25 MB max HTTP browser upload; larger files placed in data/pbf/
+      fileSize: pbfMaxMb * 1024 * 1024, // Configurable via UPLOAD_MAX_PBF_MB in .env
     },
   });
 
@@ -1282,6 +1295,7 @@ async function startServer() {
         },
         datasets,
         storage: datasetManager.getStorageStatus(),
+        uploadLimits,
       });
       return;
     }
@@ -1297,6 +1311,7 @@ async function startServer() {
       compileStatus: datasetManager.getCompileStatus(),
       pbfDirectory: BASE_PBF_DIR,
       storage: datasetManager.getStorageStatus(),
+      uploadLimits,
     });
   });
 
@@ -1891,6 +1906,7 @@ async function startServer() {
           totalFiles: pmtiles.files.length,
         },
         customLayersCount,
+        uploadLimits,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1985,7 +2001,7 @@ async function startServer() {
 
   const layerUpload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 25 * 1024 * 1024 },
+    limits: { fileSize: layerMaxMb * 1024 * 1024 },
   });
 
   app.get('/api/custom-layers', requireAuth, async (_req, res) => {
@@ -1994,6 +2010,7 @@ async function startServer() {
       res.json({
         layers,
         storageBackend: datasetManager.getPgPool() ? 'postgis' : 'disk',
+        uploadMaxMb: layerMaxMb,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -2153,6 +2170,23 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
+  });
+
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        const isLayer = req.path.startsWith('/api/custom-layers');
+        const activeMb = isLayer ? layerMaxMb : pbfMaxMb;
+        const envKey = isLayer ? 'UPLOAD_MAX_LAYER_MB' : 'UPLOAD_MAX_PBF_MB';
+        res.status(413).json({
+          error: `Ukuran file melebihi batas unggahan ${activeMb} MB (atur ${envKey} di .env untuk menaikkan batas).`,
+        });
+        return;
+      }
+      res.status(400).json({ error: `Gagal mengunggah file: ${err.message}` });
+      return;
+    }
+    next(err);
   });
 
   const isProd = process.env.NODE_ENV === 'production';

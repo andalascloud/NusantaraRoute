@@ -573,7 +573,16 @@ export interface RoutingGraphStore {
   getNode(index: number): Promise<GraphNode>;
   getEdges(index: number): Promise<GraphEdge[]>;
   getNodeSync?(index: number): GraphNode;
+  getNodeCoordsE7Sync?(index: number): [number, number];
   getEdgesSync?(index: number): GraphEdge[];
+  forEachRawEdgeSync?(
+    index: number,
+    cb: (to: number, distanceMeters: number, nameId: number, flags: number) => void,
+  ): void;
+  findRawEdgeSync?(
+    from: number,
+    to: number,
+  ): { distanceMeters: number; nameId: number; flags: number } | null;
   snapToNearestNode(
     lon: number,
     lat: number,
@@ -660,9 +669,18 @@ export interface OverlayEdge {
 
 export interface OverlayGraphData {
   overlayToFull: Uint32Array;
+  ovCoordsE7?: Int32Array;
   findOverlayIndex(fullNodeId: number): number;
   getOverlayEdges(ovIdx: number): OverlayEdge[];
   getIncomingOverlayEdges?(ovIdx: number): OverlayEdge[];
+  forEachOverlayEdgeSync?(
+    ovIdx: number,
+    cb: (toOverlay: number, distanceMeters: number, nameId: number, flags: number) => void,
+  ): void;
+  forEachIncomingOverlayEdgeSync?(
+    ovIdx: number,
+    cb: (fromOverlay: number, distanceMeters: number, nameId: number, flags: number) => void,
+  ): void;
 }
 
 export interface DirectionsRequest {

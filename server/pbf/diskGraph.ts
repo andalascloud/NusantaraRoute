@@ -13,10 +13,15 @@ import type {
   RoutingGraphStore,
   SpatialLocationRecord,
 } from '../types.ts';
-import { haversineMeters, unpackEdgeFlags } from './diskCompiler.ts';
+import {
+  buildOverlayReverseIndexFileSync,
+  haversineMeters,
+  OVERLAY_REV_V2_MAGIC,
+  unpackEdgeFlags,
+} from './diskCompiler.ts';
 import { buildLocationDiskIndexes, DiskLocationIndexReader } from './locIndex.ts';
 
-const PAGE_SIZE = 4096;
+const PAGE_SIZE = 65536;
 export const OVERLAY_V2_MAGIC = 0x32564f00;
 
 function binarySearchUint32(arr: Uint32Array, target: number): number {
@@ -37,19 +42,39 @@ class LruPagedFile {
   private fileSize: number;
   private maxPages: number;
   private cache = new Map<number, Buffer>();
+  private lastIdx0 = -1;
+  private lastBuf0: Buffer | null = null;
+  private lastIdx1 = -1;
+  private lastBuf1: Buffer | null = null;
 
-  constructor(filePath: string, maxPages = 4096) {
+  constructor(filePath: string, maxPages = 1024) {
     this.fd = fs.openSync(filePath, 'r');
     this.fileSize = fs.fstatSync(this.fd).size;
     this.maxPages = maxPages;
   }
 
   private getPage(pageIndex: number): Buffer {
+    if (pageIndex === this.lastIdx0 && this.lastBuf0) {
+      return this.lastBuf0;
+    }
+    if (pageIndex === this.lastIdx1 && this.lastBuf1) {
+      const buf = this.lastBuf1;
+      this.lastIdx1 = this.lastIdx0;
+      this.lastBuf1 = this.lastBuf0;
+      this.lastIdx0 = pageIndex;
+      this.lastBuf0 = buf;
+      return buf;
+    }
+
     const existing = this.cache.get(pageIndex);
     if (existing) {
-      // Refresh LRU order
+      // Refresh LRU order periodically on non-hot hits
       this.cache.delete(pageIndex);
       this.cache.set(pageIndex, existing);
+      this.lastIdx1 = this.lastIdx0;
+      this.lastBuf1 = this.lastBuf0;
+      this.lastIdx0 = pageIndex;
+      this.lastBuf0 = existing;
       return existing;
     }
 
@@ -62,9 +87,19 @@ class LruPagedFile {
 
     if (this.cache.size >= this.maxPages) {
       const oldestKey = this.cache.keys().next().value;
-      if (oldestKey !== undefined) this.cache.delete(oldestKey);
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+        if (oldestKey === this.lastIdx1) {
+          this.lastIdx1 = -1;
+          this.lastBuf1 = null;
+        }
+      }
     }
     this.cache.set(pageIndex, buf);
+    this.lastIdx1 = this.lastIdx0;
+    this.lastBuf1 = this.lastBuf0;
+    this.lastIdx0 = pageIndex;
+    this.lastBuf0 = buf;
     return buf;
   }
 
@@ -98,8 +133,73 @@ class LruPagedFile {
     return out;
   }
 
+  readInt32Pair(byteOffset: number): [number, number] {
+    if (byteOffset + 8 > this.fileSize) return [0, 0];
+    const pageIdx = Math.floor(byteOffset / PAGE_SIZE);
+    const pageOff = byteOffset - pageIdx * PAGE_SIZE;
+    const page = this.getPage(pageIdx);
+    if (pageOff + 8 <= page.length) {
+      return [page.readInt32LE(pageOff), page.readInt32LE(pageOff + 4)];
+    }
+    const buf = this.readBytes(byteOffset, 8);
+    return buf.length >= 8 ? [buf.readInt32LE(0), buf.readInt32LE(4)] : [0, 0];
+  }
+
+  readUint32Pair(byteOffset: number): [number, number] {
+    if (byteOffset + 8 > this.fileSize) return [0, 0];
+    const pageIdx = Math.floor(byteOffset / PAGE_SIZE);
+    const pageOff = byteOffset - pageIdx * PAGE_SIZE;
+    const page = this.getPage(pageIdx);
+    if (pageOff + 8 <= page.length) {
+      return [page.readUInt32LE(pageOff), page.readUInt32LE(pageOff + 4)];
+    }
+    const buf = this.readBytes(byteOffset, 8);
+    return buf.length >= 8 ? [buf.readUInt32LE(0), buf.readUInt32LE(4)] : [0, 0];
+  }
+
+  forEachRecord16(
+    byteOffset: number,
+    count: number,
+    cb: (a: number, b: number, c: number, d: number) => void,
+  ): void {
+    if (count <= 0 || byteOffset + 16 > this.fileSize) return;
+    let remaining = count;
+    let cursor = byteOffset;
+    while (remaining > 0 && cursor + 16 <= this.fileSize) {
+      const pageIdx = Math.floor(cursor / PAGE_SIZE);
+      const pageOff = cursor - pageIdx * PAGE_SIZE;
+      const page = this.getPage(pageIdx);
+      const maxInPage = Math.floor((page.length - pageOff) / 16);
+      if (maxInPage > 0) {
+        const batch = Math.min(remaining, maxInPage);
+        let off = pageOff;
+        for (let i = 0; i < batch; i++) {
+          cb(
+            page.readUInt32LE(off),
+            page.readUInt32LE(off + 4),
+            page.readUInt32LE(off + 8),
+            page.readUInt32LE(off + 12),
+          );
+          off += 16;
+        }
+        remaining -= batch;
+        cursor += batch * 16;
+      } else {
+        const buf = this.readBytes(cursor, 16);
+        if (buf.length < 16) break;
+        cb(buf.readUInt32LE(0), buf.readUInt32LE(4), buf.readUInt32LE(8), buf.readUInt32LE(12));
+        remaining--;
+        cursor += 16;
+      }
+    }
+  }
+
   close(): void {
     this.cache.clear();
+    this.lastIdx0 = -1;
+    this.lastIdx1 = -1;
+    this.lastBuf0 = null;
+    this.lastBuf1 = null;
     try {
       fs.closeSync(this.fd);
     } catch {
@@ -160,6 +260,7 @@ export class DiskRoutingGraph implements RoutingGraphStore {
   private names: string[];
   private overlay: OverlayGraphData | null = null;
   private overlayFile: LruPagedFile | null = null;
+  private overlayRevFile: LruPagedFile | null = null;
   private locationsCache: SpatialLocationRecord[] | null = null;
   private locIndex: DiskLocationIndexReader | null = null;
   private locIndexBuildPromise: Promise<DiskLocationIndexReader | null> | null = null;
@@ -172,9 +273,9 @@ export class DiskRoutingGraph implements RoutingGraphStore {
     this.nodeCount = metadata.stats.routableNodes;
     this.edgeCount = metadata.stats.routableEdges;
 
-    this.nodesFile = new LruPagedFile(path.join(indexDir, 'nodes.bin'), 16384);
-    this.offsetsFile = new LruPagedFile(path.join(indexDir, 'adj_offsets.bin'), 8192);
-    this.edgesFile = new LruPagedFile(path.join(indexDir, 'edges.bin'), 24576);
+    this.nodesFile = new LruPagedFile(path.join(indexDir, 'nodes.bin'), 2048);
+    this.offsetsFile = new LruPagedFile(path.join(indexDir, 'adj_offsets.bin'), 1024);
+    this.edgesFile = new LruPagedFile(path.join(indexDir, 'edges.bin'), 3072);
     this.spatialFd = fs.openSync(path.join(indexDir, 'spatial_grid.bin'), 'r');
 
     const spatialMeta = JSON.parse(
@@ -189,12 +290,16 @@ export class DiskRoutingGraph implements RoutingGraphStore {
     this.locationsPath = path.join(indexDir, 'locations.ndjson');
   }
 
+  getNodeCoordsE7Sync(index: number): [number, number] {
+    return this.nodesFile.readInt32Pair(index * 8);
+  }
+
   getNodeSync(index: number): GraphNode {
-    const buf = this.nodesFile.readBytes(index * 8, 8);
+    const [lonE7, latE7] = this.nodesFile.readInt32Pair(index * 8);
     return {
       index,
-      lon: buf.readInt32LE(0) / 1e7,
-      lat: buf.readInt32LE(4) / 1e7,
+      lon: lonE7 / 1e7,
+      lat: latE7 / 1e7,
     };
   }
 
@@ -204,6 +309,32 @@ export class DiskRoutingGraph implements RoutingGraphStore {
 
   async getNode(index: number): Promise<GraphNode> {
     return this.getNodeSync(index);
+  }
+
+  forEachRawEdgeSync(
+    index: number,
+    cb: (to: number, distanceMeters: number, nameId: number, flags: number) => void,
+  ): void {
+    const [startE, endE] = this.offsetsFile.readUint32Pair(index * 4);
+    const count = endE - startE;
+    if (count <= 0) return;
+    this.edgesFile.forEachRecord16(startE * 16, count, cb);
+  }
+
+  findRawEdgeSync(
+    from: number,
+    to: number,
+  ): { distanceMeters: number; nameId: number; flags: number } | null {
+    const [startE, endE] = this.offsetsFile.readUint32Pair(from * 4);
+    const count = endE - startE;
+    if (count <= 0) return null;
+    let found: { distanceMeters: number; nameId: number; flags: number } | null = null;
+    this.edgesFile.forEachRecord16(startE * 16, count, (eTo, dist, nameId, flags) => {
+      if (found === null && eTo === to) {
+        found = { distanceMeters: dist, nameId, flags };
+      }
+    });
+    return found;
   }
 
   getEdgesSync(index: number): GraphEdge[] {
@@ -296,20 +427,33 @@ export class DiskRoutingGraph implements RoutingGraphStore {
     const gx = Math.floor(lon / this.spatialCellDeg);
     const gy = Math.floor(lat / this.spatialCellDeg);
 
+    const profileMask =
+      profile === 'driving-car'
+        ? 1 << 13
+        : profile === 'driving-hgv'
+          ? 1 << 14
+          : profile === 'cycling-regular'
+            ? 1 << 15
+            : 1 << 16;
+    const ferryOrProfileMask = (1 << 18) | profileMask;
+
     const hasValidEdge = (idx: number): boolean => {
-      const edges = this._getEdgesSync(idx);
-      for (const e of edges) {
-        if (e.ferry) return true;
-        if (profile === 'driving-car' && e.allowCar) return true;
-        if (profile === 'driving-hgv' && e.allowHgv) return true;
-        if (profile === 'cycling-regular' && e.allowBike) return true;
-        if (profile === 'foot-walking' && e.allowFoot) return true;
-      }
-      return false;
+      let ok = false;
+      this.forEachRawEdgeSync(idx, (_to, _dist, _nameId, flags) => {
+        if (!ok && (flags & ferryOrProfileMask) !== 0) {
+          ok = true;
+        }
+      });
+      return ok;
     };
 
+    const lonE7 = Math.round(lon * 1e7);
+    const latE7 = Math.round(lat * 1e7);
+    const lonScale = 111319.49 * Math.cos((lat * Math.PI) / 180) * 1e-7;
+    const latScale = 111132.95 * 1e-7;
+
     let bestIdx = -1;
-    let bestDist = Infinity;
+    let bestDistSq = Infinity;
 
     // 0.1 deg cell ≈ 11 km; ring 0..2 covers ~22-30 km
     for (let ring = 0; ring <= 2; ring++) {
@@ -320,19 +464,24 @@ export class DiskRoutingGraph implements RoutingGraphStore {
           if (!cell) continue;
           for (let i = 0; i < cell.length; i++) {
             const idx = cell[i];
-            const n = this._getNodeSync(idx);
-            const d = haversineMeters(lon, lat, n.lon, n.lat);
-            if (d < bestDist && hasValidEdge(idx)) {
-              bestDist = d;
+            const [nLonE7, nLatE7] = this.nodesFile.readInt32Pair(idx * 8);
+            const mx = (nLonE7 - lonE7) * lonScale;
+            const my = (nLatE7 - latE7) * latScale;
+            const dSq = mx * mx + my * my;
+            if (dSq < bestDistSq && hasValidEdge(idx)) {
+              bestDistSq = dSq;
               bestIdx = idx;
             }
           }
         }
       }
-      if (bestIdx !== -1 && bestDist <= 3000) break;
+      if (bestIdx !== -1 && bestDistSq <= 3000 * 3000) break;
     }
 
-    if (bestIdx === -1 || bestDist > maxDistanceMeters) return null;
+    if (bestIdx === -1) return null;
+    const [bLonE7, bLatE7] = this.nodesFile.readInt32Pair(bestIdx * 8);
+    const bestDist = haversineMeters(lon, lat, bLonE7 / 1e7, bLatE7 / 1e7);
+    if (bestDist > maxDistanceMeters) return null;
     return { nodeIndex: bestIdx, distanceMeters: bestDist };
   }
 
@@ -369,34 +518,64 @@ export class DiskRoutingGraph implements RoutingGraphStore {
       }
       fs.closeSync(ovFd);
 
+      // Cache compact Int32 coordinates (8 bytes/overlay node) for zero-IO heuristic calls
+      const ovCoordsE7 = new Int32Array(ovNodeCount * 2);
+      for (let i = 0; i < ovNodeCount; i++) {
+        const [lonE7, latE7] = this.nodesFile.readInt32Pair(overlayToFull[i] * 8);
+        ovCoordsE7[i * 2] = lonE7;
+        ovCoordsE7[i * 2 + 1] = latE7;
+      }
+
       const offsetsStart = 16 + ovNodeCount * 4;
       const edgesStart = offsetsStart + (ovNodeCount + 1) * 4;
-      const pagedOverlay = new LruPagedFile(ovPath, 12288);
+      const pagedOverlay = new LruPagedFile(ovPath, 1536);
       this.overlayFile = pagedOverlay;
       const names = this.names;
+
+      // Prefer persistent disk CSR reverse overlay index (overlay_rev.bin)
+      let pagedRevOverlay: LruPagedFile | null = null;
+      const revOffsetsStart = 16;
+      const revEdgesStart = 16 + (ovNodeCount + 1) * 4;
+      const revPath = buildOverlayReverseIndexFileSync(this.indexDir);
+      if (revPath && fs.existsSync(revPath)) {
+        let revFd = -1;
+        try {
+          revFd = fs.openSync(revPath, 'r');
+          const rHead = Buffer.allocUnsafe(16);
+          if (
+            fs.readSync(revFd, rHead, 0, 16, 0) === 16 &&
+            rHead.readUInt32LE(0) === OVERLAY_REV_V2_MAGIC &&
+            rHead.readUInt32LE(4) === 2 &&
+            rHead.readUInt32LE(8) === ovNodeCount &&
+            rHead.readUInt32LE(12) === ovEdgeCount
+          ) {
+            pagedRevOverlay = new LruPagedFile(revPath, 1536);
+            this.overlayRevFile = pagedRevOverlay;
+          }
+        } catch {
+          pagedRevOverlay = null;
+        } finally {
+          if (revFd !== -1) fs.closeSync(revFd);
+        }
+      }
 
       let revBuilt = false;
       let revOffsets: Uint32Array | null = null;
       let revFromOv: Uint32Array | null = null;
 
-      const ensureReverseOverlay = () => {
+      const ensureReverseOverlayFallback = () => {
         if (revBuilt) return;
         revBuilt = true;
         if (ovNodeCount === 0 || ovEdgeCount === 0) return;
 
         const inCounts = new Uint32Array(ovNodeCount);
         for (let fromOv = 0; fromOv < ovNodeCount; fromOv++) {
-          const offBuf = pagedOverlay.readBytes(offsetsStart + fromOv * 4, 8);
-          if (offBuf.length < 8) continue;
-          const startE = offBuf.readUInt32LE(0);
-          const endE = offBuf.readUInt32LE(4);
+          const [startE, endE] = pagedOverlay.readUint32Pair(offsetsStart + fromOv * 4);
           const count = endE - startE;
           if (count <= 0) continue;
-          const eBuf = pagedOverlay.readBytes(edgesStart + startE * 16, count * 16);
-          for (let i = 0; i < count; i++) {
-            const toOv = eBuf.readUInt32LE(i * 16);
+          pagedOverlay.forEachRecord16(edgesStart + startE * 16, count, (toOv) => {
             if (toOv < ovNodeCount) inCounts[toOv]++;
-          }
+          });
         }
 
         const rOffsets = new Uint32Array(ovNodeCount + 1);
@@ -407,85 +586,105 @@ export class DiskRoutingGraph implements RoutingGraphStore {
         const cursor = new Uint32Array(rOffsets);
 
         for (let fromOv = 0; fromOv < ovNodeCount; fromOv++) {
-          const offBuf = pagedOverlay.readBytes(offsetsStart + fromOv * 4, 8);
-          if (offBuf.length < 8) continue;
-          const startE = offBuf.readUInt32LE(0);
-          const endE = offBuf.readUInt32LE(4);
+          const [startE, endE] = pagedOverlay.readUint32Pair(offsetsStart + fromOv * 4);
           const count = endE - startE;
           if (count <= 0) continue;
-          const eBuf = pagedOverlay.readBytes(edgesStart + startE * 16, count * 16);
-          for (let i = 0; i < count; i++) {
-            const toOv = eBuf.readUInt32LE(i * 16);
+          pagedOverlay.forEachRecord16(edgesStart + startE * 16, count, (toOv) => {
             if (toOv < ovNodeCount) {
               rFromOv[cursor[toOv]++] = fromOv;
             }
-          }
+          });
         }
 
         revOffsets = rOffsets;
         revFromOv = rFromOv;
       };
 
-      const readEdges = (ovIdx: number): OverlayEdge[] => {
-        if (ovIdx < 0 || ovIdx >= ovNodeCount || ovEdgeCount === 0) return [];
-        const offBuf = pagedOverlay.readBytes(offsetsStart + ovIdx * 4, 8);
-        if (offBuf.length < 8) return [];
-        const startE = offBuf.readUInt32LE(0);
-        const endE = offBuf.readUInt32LE(4);
+      const forEachOverlayEdgeSync = (
+        ovIdx: number,
+        cb: (toOverlay: number, distanceMeters: number, nameId: number, flags: number) => void,
+      ): void => {
+        if (ovIdx < 0 || ovIdx >= ovNodeCount || ovEdgeCount === 0) return;
+        const [startE, endE] = pagedOverlay.readUint32Pair(offsetsStart + ovIdx * 4);
         const count = endE - startE;
-        if (count <= 0) return [];
+        if (count <= 0) return;
+        pagedOverlay.forEachRecord16(edgesStart + startE * 16, count, cb);
+      };
 
-        const eBuf = pagedOverlay.readBytes(edgesStart + startE * 16, count * 16);
-        const fullFrom = overlayToFull[ovIdx];
-        const out: OverlayEdge[] = new Array(count);
-        for (let i = 0; i < count; i++) {
-          const base = i * 16;
-          const toOv = eBuf.readUInt32LE(base);
-          const dist = eBuf.readUInt32LE(base + 4);
-          const nameId = eBuf.readUInt32LE(base + 8);
-          const flags = eBuf.readUInt32LE(base + 12);
-          const u = unpackEdgeFlags(flags);
-          out[i] = {
-            fromOverlay: ovIdx,
-            toOverlay: toOv,
-            distanceMeters: dist,
-            highway: u.highway,
-            maxSpeedKmh: u.maxSpeedKmh,
-            toll: u.toll,
-            ferry: u.ferry,
-            motorway: u.motorway,
-            roundabout: u.roundabout,
-            allowCar: u.allowCar,
-            allowHgv: u.allowHgv,
-            allowBike: u.allowBike,
-            allowFoot: u.allowFoot,
-            name: names[nameId] ?? 'Jalan',
-            fullFrom,
-            fullTo: overlayToFull[toOv],
-          };
+      const forEachIncomingOverlayEdgeSync = (
+        ovIdx: number,
+        cb: (fromOverlay: number, distanceMeters: number, nameId: number, flags: number) => void,
+      ): void => {
+        if (ovIdx < 0 || ovIdx >= ovNodeCount || ovEdgeCount === 0) return;
+        if (pagedRevOverlay) {
+          const [startR, endR] = pagedRevOverlay.readUint32Pair(revOffsetsStart + ovIdx * 4);
+          const count = endR - startR;
+          if (count <= 0) return;
+          pagedRevOverlay.forEachRecord16(revEdgesStart + startR * 16, count, cb);
+          return;
         }
+        ensureReverseOverlayFallback();
+        if (!revOffsets || !revFromOv) return;
+        const startR = revOffsets[ovIdx];
+        const endR = revOffsets[ovIdx + 1];
+        for (let i = startR; i < endR; i++) {
+          const fromOv = revFromOv[i];
+          forEachOverlayEdgeSync(fromOv, (toOv, dist, nameId, flags) => {
+            if (toOv === ovIdx) {
+              cb(fromOv, dist, nameId, flags);
+            }
+          });
+        }
+      };
+
+      const buildOverlayEdgeObj = (
+        fromOv: number,
+        toOv: number,
+        dist: number,
+        nameId: number,
+        flags: number,
+      ): OverlayEdge => {
+        const u = unpackEdgeFlags(flags);
+        return {
+          fromOverlay: fromOv,
+          toOverlay: toOv,
+          distanceMeters: dist,
+          highway: u.highway,
+          maxSpeedKmh: u.maxSpeedKmh,
+          toll: u.toll,
+          ferry: u.ferry,
+          motorway: u.motorway,
+          roundabout: u.roundabout,
+          allowCar: u.allowCar,
+          allowHgv: u.allowHgv,
+          allowBike: u.allowBike,
+          allowFoot: u.allowFoot,
+          name: names[nameId] ?? 'Jalan',
+          fullFrom: overlayToFull[fromOv],
+          fullTo: overlayToFull[toOv],
+        };
+      };
+
+      const readEdges = (ovIdx: number): OverlayEdge[] => {
+        const out: OverlayEdge[] = [];
+        forEachOverlayEdgeSync(ovIdx, (toOv, dist, nameId, flags) => {
+          out.push(buildOverlayEdgeObj(ovIdx, toOv, dist, nameId, flags));
+        });
         return out;
       };
 
       this.overlay = {
         overlayToFull,
+        ovCoordsE7,
         findOverlayIndex: (fullNodeId: number) => binarySearchUint32(overlayToFull, fullNodeId),
         getOverlayEdges: readEdges,
+        forEachOverlayEdgeSync,
+        forEachIncomingOverlayEdgeSync,
         getIncomingOverlayEdges: (ovIdx: number): OverlayEdge[] => {
-          ensureReverseOverlay();
-          if (!revOffsets || !revFromOv || ovIdx < 0 || ovIdx >= ovNodeCount) return [];
-          const startR = revOffsets[ovIdx];
-          const endR = revOffsets[ovIdx + 1];
           const incoming: OverlayEdge[] = [];
-          for (let i = startR; i < endR; i++) {
-            const fromOv = revFromOv[i];
-            const fwdEdges = readEdges(fromOv);
-            for (const fe of fwdEdges) {
-              if (fe.toOverlay === ovIdx) {
-                incoming.push(fe);
-              }
-            }
-          }
+          forEachIncomingOverlayEdgeSync(ovIdx, (fromOv, dist, nameId, flags) => {
+            incoming.push(buildOverlayEdgeObj(fromOv, ovIdx, dist, nameId, flags));
+          });
           return incoming;
         },
       };
@@ -1031,6 +1230,8 @@ export class DiskRoutingGraph implements RoutingGraphStore {
     this.edgesFile.close();
     this.overlayFile?.close();
     this.overlayFile = null;
+    this.overlayRevFile?.close();
+    this.overlayRevFile = null;
     this.locIndex?.close();
     this.locIndex = null;
     this.spatialCache.clear();

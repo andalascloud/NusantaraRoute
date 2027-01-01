@@ -89,6 +89,7 @@ export function DatasetManagerView({
   const [engineInfo, setEngineInfo] = useState<{
     postgisConnected: boolean;
     customLayersCount: number;
+    pbfMaxMb: number;
   } | null>(null);
   const [pmtilesStatus, setPmtilesStatus] = useState<PmtilesStatus | null>(null);
   const [legacyStatus, setLegacyStatus] = useState<LegacyRoutingTablesStatus | null>(null);
@@ -97,6 +98,7 @@ export function DatasetManagerView({
   const [switchingPmtiles, setSwitchingPmtiles] = useState<string | null>(null);
 
   const isAdmin = userRole === 'admin';
+  const pbfMaxMb = engineInfo?.pbfMaxMb ?? 25;
 
   const loadEngineAndPmtiles = useCallback(async () => {
     try {
@@ -109,10 +111,15 @@ export function DatasetManagerView({
         const engJson = (await engRes.json()) as {
           postgisConnected?: boolean;
           customLayersCount?: number;
+          uploadLimits?: { pbfMaxMb?: number; layerMaxMb?: number };
         };
         setEngineInfo({
           postgisConnected: Boolean(engJson.postgisConnected),
           customLayersCount: engJson.customLayersCount ?? 0,
+          pbfMaxMb:
+            typeof engJson.uploadLimits?.pbfMaxMb === 'number' && engJson.uploadLimits.pbfMaxMb > 0
+              ? engJson.uploadLimits.pbfMaxMb
+              : 25,
         });
       }
       if (pmRes.ok) {
@@ -288,6 +295,12 @@ export function DatasetManagerView({
     if (!isAdmin || isCompiling) return;
     if (!selectedFile) {
       setErrorMsg('Pilih file .osm.pbf terlebih dahulu sebelum mengunggah.');
+      return;
+    }
+    if (selectedFile.size > pbfMaxMb * 1024 * 1024) {
+      setErrorMsg(
+        `Ukuran file (${formatBytes(selectedFile.size)}) melebihi batas unggahan ${pbfMaxMb} MB. Naikkan UPLOAD_MAX_PBF_MB di file .env atau letakkan file langsung di folder lokal.`,
+      );
       return;
     }
 
@@ -854,14 +867,15 @@ export function DatasetManagerView({
               </div>
             </section>
 
-            {/* Browser Upload Form (<= 25 MB) */}
+            {/* Browser Upload Form */}
             <section className="bg-white border border-slate-200 rounded-lg p-6">
               <h2 className="text-base font-semibold text-slate-900">
-                Unggah File OpenStreetMap (.osm.pbf) via Browser (≤ 25 MB)
+                Unggah File OpenStreetMap (.osm.pbf) via Browser (&le; {pbfMaxMb} MB)
               </h2>
               <p className="mt-1 text-sm text-slate-600">
-                Cocok untuk ekstrak level kota/kabupaten. Untuk file provinsi atau nasional &gt; 25
-                MB, gunakan metode peletakan manual di folder lokal di atas.
+                Cocok untuk ekstrak level kota/kabupaten. Untuk file provinsi atau nasional &gt;{' '}
+                {pbfMaxMb} MB, gunakan metode peletakan manual di folder lokal di atas atau atur{' '}
+                <code>UPLOAD_MAX_PBF_MB</code> di <code>.env</code>.
               </p>
 
               <form onSubmit={handleUpload} className="mt-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
