@@ -16,8 +16,6 @@ import { userStore } from './userStore.ts';
 import { compileOsmPbfToDiskIndex } from './pbf/diskCompiler.ts';
 import { DiskRoutingGraph } from './pbf/diskGraph.ts';
 import { ensureBuiltInInterIslandPbf } from './pbf/interIslandSampleBuilder.ts';
-import { compileOsmPbfToPostgres } from './pbf/postgresCompiler.ts';
-import { PostgresRoutingGraph } from './pbf/postgresGraph.ts';
 import { ensureBuiltInJakartaPbf } from './pbf/sampleBuilder.ts';
 import type {
   BoundingBox,
@@ -33,6 +31,7 @@ export const BASE_INDEX_DIR = path.resolve(process.cwd(), 'data', 'index');
 const TEMP_WORK_DIR = path.resolve(process.cwd(), 'data', 'tmp');
 const FALLBACK_DATA_ROOT = path.join(os.tmpdir(), 'nusantara-route-data');
 const COMPILE_STATUS_PATH = path.resolve(process.cwd(), 'data', 'compile-status.json');
+const ACTIVE_DATASET_PATH = path.resolve(process.cwd(), 'data', 'active-dataset.json');
 
 const BUILTIN_JAKARTA_ID = 'jakarta-pusat-sample';
 const BUILTIN_JAKARTA_FILE = 'jakarta-pusat.osm.pbf';
@@ -40,7 +39,7 @@ const BUILTIN_JAKARTA_FILE = 'jakarta-pusat.osm.pbf';
 const BUILTIN_INTERISLAND_ID = 'nusantara-lintas-pulau-sample';
 const BUILTIN_INTERISLAND_FILE = 'nusantara-lintas-pulau.osm.pbf';
 
-export type StorageBackendMode = 'postgres-pgrouting' | 'disk-csr';
+export type StorageBackendMode = 'disk-csr';
 
 async function ensureWritableDir(preferredDir: string, fallbackSubdir: string): Promise<string> {
   const tryProbe = async (dir: string): Promise<boolean> => {
@@ -223,8 +222,8 @@ class DatasetManager {
       if (pool) {
         this.pgPool = pool;
         this.postgisInfo = await ensurePostgisSchema(pool);
-        // PostGIS is now dedicated to Custom POI, Street Overrides, and Custom Layers.
-        // Routing runs directly via Valhalla (with lightweight local Disk CSR fallback).
+        // PostGIS is dedicated strictly to Custom POI, Street Overrides, GeoJSON Custom Layers, and app metadata.
+        // Routing, Matrix, Isochrones, Snap, Optimization, and Geocode run directly on Disk CSR indexes.
         this.storageMode = 'disk-csr';
       }
     }
@@ -257,7 +256,7 @@ class DatasetManager {
     const activeMeta = this.getActiveGraph().metadata;
     systemLogStore.info(
       'system',
-      `Mesin NusantaraRoute aktif (Valhalla/Disk CSR · PostGIS Custom POI & Layer) · Dataset lokal: ${activeMeta.name}`,
+      `Mesin NusantaraRoute aktif (Disk CSR Fast Engine · PostGIS Custom POI & Layer GeoJSON) · Dataset lokal: ${activeMeta.name}`,
       {
         meta: {
           storageMode: this.storageMode,
@@ -270,99 +269,47 @@ class DatasetManager {
     );
   }
 
-  private async initFromPostgres(
-    pool: Pool,
-    jakartaPbfPath: string,
-    interIslandPbfPath: string,
-  ): Promise<void> {
-    const res = await pool.query<{
-      id: string;
-      name: string;
-      filename: string;
-      file_size_bytes: string;
-      index_size_bytes: string;
-      source: string;
-      is_built_in: boolean;
-      is_active: boolean;
-      loaded_at: Date | string;
-      min_lon: number;
-      min_lat: number;
-      max_lon: number;
-      max_lat: number;
-      center_lon: number;
-      center_lat: number;
-      sample_points: [number, number][];
-      stats: OsmDatasetMetadata['stats'];
-    }>('SELECT * FROM datasets ORDER BY is_built_in DESC, loaded_at ASC');
-
-    let preferredActiveId: string | null = null;
-    for (const row of res.rows) {
-      const meta: OsmDatasetMetadata = {
-        id: row.id,
-        name: row.name,
-        filename: row.filename,
-        fileSizeBytes: Number(row.file_size_bytes),
-        indexSizeBytes: Number(row.index_size_bytes),
-        source: row.source,
-        isBuiltIn: row.is_built_in,
-        isActive: row.is_active,
-        loadedAt:
-          row.loaded_at instanceof Date ? row.loaded_at.toISOString() : String(row.loaded_at),
-        bbox: {
-          minLon: row.min_lon,
-          minLat: row.min_lat,
-          maxLon: row.max_lon,
-          maxLat: row.max_lat,
-        },
-        center: [row.center_lon, row.center_lat],
-        samplePoints: Array.isArray(row.sample_points) ? row.sample_points : [[row.center_lon, row.center_lat]],
-        stats: row.stats,
+  private async readSavedActiveDatasetId(): Promise<string | null> {
+    try {
+      if (!fs.existsSync(ACTIVE_DATASET_PATH)) return null;
+      const parsed = JSON.parse(await fs.promises.readFile(ACTIVE_DATASET_PATH, 'utf8')) as {
+        activeId?: string;
       };
-      this.graphs.set(meta.id, new PostgresRoutingGraph(pool, meta));
-      if (row.is_active) preferredActiveId = row.id;
+      return typeof parsed.activeId === 'string' && parsed.activeId.trim()
+        ? parsed.activeId.trim()
+        : null;
+    } catch {
+      return null;
     }
+  }
 
-    if (!this.graphs.has(BUILTIN_JAKARTA_ID)) {
-      const meta = await compileOsmPbfToPostgres({
-        pool,
-        pbfPath: jakartaPbfPath,
-        tempDir: this.writableTmpDir,
-        id: BUILTIN_JAKARTA_ID,
-        name: 'Jakarta Pusat (Sampel Perkotaan PostGIS)',
-        filename: BUILTIN_JAKARTA_FILE,
-        isBuiltIn: true,
-      });
-      this.graphs.set(BUILTIN_JAKARTA_ID, new PostgresRoutingGraph(pool, meta));
+  private async persistActiveDatasetId(id: string): Promise<void> {
+    try {
+      await fs.promises.mkdir(path.dirname(ACTIVE_DATASET_PATH), { recursive: true });
+      await fs.promises.writeFile(
+        ACTIVE_DATASET_PATH,
+        JSON.stringify({ activeId: id, updatedAt: new Date().toISOString() }, null, 2),
+      );
+    } catch {
+      // ignore read-only fs errors
     }
+  }
 
-    const existingInter = this.graphs.get(BUILTIN_INTERISLAND_ID);
-    const interPbfSize = fs.existsSync(interIslandPbfPath)
-      ? (await fs.promises.stat(interIslandPbfPath)).size
-      : 0;
-    if (
-      !existingInter ||
-      (existingInter.metadata.stats?.waysCount ?? 0) < 45 ||
-      (interPbfSize > 0 && existingInter.metadata.fileSizeBytes !== interPbfSize)
-    ) {
-      const meta = await compileOsmPbfToPostgres({
-        pool,
-        pbfPath: interIslandPbfPath,
-        tempDir: this.writableTmpDir,
-        id: BUILTIN_INTERISLAND_ID,
-        name: 'Nusantara Lintas Pulau (Sumatera–Jawa–Bali–Lombok + Feri)',
-        filename: BUILTIN_INTERISLAND_FILE,
-        isBuiltIn: true,
-      });
-      this.graphs.set(BUILTIN_INTERISLAND_ID, new PostgresRoutingGraph(pool, meta));
+  private async findIndonesiaPbfEntry(): Promise<{ filename: string; fileSizeBytes: number } | null> {
+    const localFiles = await this.scanLocalPbfFiles().catch(() => []);
+    const exactMatch = localFiles.find(
+      (f) => !f.isBuiltIn && f.filename.toLowerCase() === 'indonesia.osm.pbf',
+    );
+    if (exactMatch) {
+      return { filename: exactMatch.filename, fileSizeBytes: exactMatch.fileSizeBytes };
     }
-
-    const targetActive =
-      preferredActiveId && this.graphs.has(preferredActiveId)
-        ? preferredActiveId
-        : this.graphs.has(BUILTIN_INTERISLAND_ID)
-          ? BUILTIN_INTERISLAND_ID
-          : BUILTIN_JAKARTA_ID;
-    await this.activateDataset(targetActive);
+    const prefixMatch = localFiles.find(
+      (f) => !f.isBuiltIn && f.filename.toLowerCase().startsWith('indonesia') && f.filename.toLowerCase().endsWith('.pbf'),
+    );
+    if (prefixMatch) {
+      return { filename: prefixMatch.filename, fileSizeBytes: prefixMatch.fileSizeBytes };
+    }
+    return null;
   }
 
   private async initFromDiskCsr(
@@ -428,9 +375,41 @@ class DatasetManager {
       this.graphs.set(BUILTIN_INTERISLAND_ID, new DiskRoutingGraph(idxDir, meta));
     }
 
-    await this.activateDataset(
-      this.graphs.has(BUILTIN_INTERISLAND_ID) ? BUILTIN_INTERISLAND_ID : BUILTIN_JAKARTA_ID,
-    );
+    const indonesiaPbf = await this.findIndonesiaPbfEntry();
+    let autoActivatedId: string | null = null;
+    let shouldAutoCompileIndonesia = false;
+
+    if (indonesiaPbf) {
+      const matchingGraph = Array.from(this.graphs.values()).find(
+        (g) => g.metadata.filename.toLowerCase() === indonesiaPbf.filename.toLowerCase(),
+      );
+      if (matchingGraph && matchingGraph.metadata.fileSizeBytes === indonesiaPbf.fileSizeBytes) {
+        autoActivatedId = matchingGraph.metadata.id;
+      } else {
+        shouldAutoCompileIndonesia = true;
+      }
+    }
+
+    const savedActiveId = await this.readSavedActiveDatasetId();
+    const initialActiveId =
+      autoActivatedId ??
+      (savedActiveId && this.graphs.has(savedActiveId)
+        ? savedActiveId
+        : this.graphs.has(BUILTIN_INTERISLAND_ID)
+          ? BUILTIN_INTERISLAND_ID
+          : BUILTIN_JAKARTA_ID);
+
+    await this.activateDataset(initialActiveId);
+
+    if (shouldAutoCompileIndonesia && indonesiaPbf && !this.isCompileActive()) {
+      systemLogStore.info(
+        'datasets',
+        `Mendeteksi ${indonesiaPbf.filename} yang belum terindeks; memulai kompilasi otomatis Disk CSR di latar belakang.`,
+      );
+      void this.startCompileLocalFile(indonesiaPbf.filename, 'Indonesia (OSM PBF)').catch((err) => {
+        console.error('[DatasetManager] Auto-compile indonesia.osm.pbf gagal dimulai:', err);
+      });
+    }
   }
 
   getActiveGraph(): RoutingGraphStore {
@@ -563,8 +542,7 @@ class DatasetManager {
       datasetId;
 
     const jobId = crypto.randomBytes(6).toString('hex');
-    const backendLabel =
-      this.storageMode === 'postgres-pgrouting' ? 'PostgreSQL + PostGIS/pgRouting' : 'indeks disk CSR';
+    const backendLabel = 'indeks disk CSR';
 
     this.compileStatus = {
       jobId,
@@ -614,37 +592,20 @@ class DatasetManager {
           this.persistCompileStatus(phaseChanged);
         };
 
-        let meta: OsmDatasetMetadata;
-        let newGraph: RoutingGraphStore;
-
-        if (this.storageMode === 'postgres-pgrouting' && this.pgPool) {
-          meta = await compileOsmPbfToPostgres({
-            pool: this.pgPool,
-            pbfPath,
-            tempDir: this.writableTmpDir,
-            id: datasetId,
-            name: cleanName,
-            filename: safeFilename,
-            isBuiltIn,
-            onProgress,
-          });
-          newGraph = new PostgresRoutingGraph(this.pgPool, meta);
-        } else {
-          const indexDir = path.resolve(this.writableIndexDir, datasetId);
-          if (!indexDir.startsWith(this.writableIndexDir + path.sep)) {
-            throw new Error('Direktori indeks tujuan tidak valid.');
-          }
-          meta = await compileOsmPbfToDiskIndex({
-            pbfPath,
-            indexDir,
-            id: datasetId,
-            name: cleanName,
-            filename: safeFilename,
-            isBuiltIn,
-            onProgress,
-          });
-          newGraph = new DiskRoutingGraph(indexDir, meta);
+        const indexDir = path.resolve(this.writableIndexDir, datasetId);
+        if (!indexDir.startsWith(this.writableIndexDir + path.sep)) {
+          throw new Error('Direktori indeks tujuan tidak valid.');
         }
+        const meta = await compileOsmPbfToDiskIndex({
+          pbfPath,
+          indexDir,
+          id: datasetId,
+          name: cleanName,
+          filename: safeFilename,
+          isBuiltIn,
+          onProgress,
+        });
+        const newGraph: RoutingGraphStore = new DiskRoutingGraph(indexDir, meta);
 
         this.graphs.set(datasetId, newGraph);
         await this.activateDataset(datasetId);
@@ -699,9 +660,7 @@ class DatasetManager {
     for (const [k, g] of this.graphs.entries()) {
       g.metadata.isActive = k === id;
     }
-    if (this.pgPool) {
-      await this.pgPool.query('UPDATE datasets SET is_active = (id = $1)', [id]);
-    }
+    await this.persistActiveDatasetId(id);
     cacheStore.bumpDatasetRevision();
     return {
       ...target.metadata,
@@ -752,8 +711,7 @@ class DatasetManager {
     }
 
     const jobId = crypto.randomBytes(6).toString('hex');
-    const backendLabel =
-      this.storageMode === 'postgres-pgrouting' ? 'PostgreSQL + PostGIS/pgRouting' : 'indeks disk CSR';
+    const backendLabel = 'indeks disk CSR';
 
     this.compileStatus = {
       jobId,
@@ -798,33 +756,16 @@ class DatasetManager {
         originalName.replace(/\.osm\.pbf$|\.pbf$/i, '').slice(0, 64) ||
         id;
 
-      let meta: OsmDatasetMetadata;
-      let graph: RoutingGraphStore;
-
-      if (this.storageMode === 'postgres-pgrouting' && this.pgPool) {
-        meta = await compileOsmPbfToPostgres({
-          pool: this.pgPool,
-          pbfPath: destPath,
-          tempDir: this.writableTmpDir,
-          id,
-          name: cleanTitle,
-          filename: safeFilename,
-          isBuiltIn: false,
-          onProgress,
-        });
-        graph = new PostgresRoutingGraph(this.pgPool, meta);
-      } else {
-        meta = await compileOsmPbfToDiskIndex({
-          pbfPath: destPath,
-          indexDir,
-          id,
-          name: cleanTitle,
-          filename: safeFilename,
-          isBuiltIn: false,
-          onProgress,
-        });
-        graph = new DiskRoutingGraph(indexDir, meta);
-      }
+      const meta = await compileOsmPbfToDiskIndex({
+        pbfPath: destPath,
+        indexDir,
+        id,
+        name: cleanTitle,
+        filename: safeFilename,
+        isBuiltIn: false,
+        onProgress,
+      });
+      const graph: RoutingGraphStore = new DiskRoutingGraph(indexDir, meta);
 
       this.graphs.set(id, graph);
       const activated = await this.activateDataset(id);

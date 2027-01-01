@@ -1,6 +1,5 @@
 import type { FeatureCollection, GeoJsonProperties, Geometry } from 'geojson';
 import GeoJSONVT from 'geojson-vt';
-import type { Pool } from 'pg';
 import vtPbf from 'vt-pbf';
 import { cacheStore } from './cacheStore.ts';
 import { customOverlayStore } from './customOverlayStore.ts';
@@ -10,7 +9,6 @@ import {
   INDONESIA_PLACES_FC,
   INDONESIA_WATER_FC,
 } from './indonesiaLandmass.ts';
-import { PostgresRoutingGraph } from './pbf/postgresGraph.ts';
 import type { BoundingBox, RoutingGraphStore } from './types.ts';
 
 type GeoJsonVtIndex = InstanceType<typeof GeoJSONVT>;
@@ -100,7 +98,7 @@ export function buildMapStyleJson(
         tiles: [tileUrl],
         minzoom: 0,
         maxzoom: 18,
-        attribution: 'NusantaraRoute Self-Hosted PostGIS Vector Tiles · OpenStreetMap',
+        attribution: 'NusantaraRoute Vector Tiles · OpenStreetMap',
       },
     },
     layers: [
@@ -557,268 +555,6 @@ export function buildMapStyleJson(
   };
 }
 
-async function generatePostgisMvtTile(
-  pool: Pool,
-  datasetId: string,
-  z: number,
-  x: number,
-  y: number,
-): Promise<Buffer> {
-  const hasRoadFilter = z < 9;
-  const simplifyTolerance = z < 6 ? 120 : z < 9 ? 30 : z < 12 ? 8 : 0;
-
-  const roadHighwayFilter =
-    z < 5
-      ? `AND (re.is_ferry = TRUE OR re.highway IN ('motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link'))`
-      : z < 8
-        ? `AND (re.is_ferry = TRUE OR re.highway IN ('motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link'))`
-        : '';
-
-  const hasStreetOverrides = customOverlayStore.hasActiveStreetOverrides();
-
-  const roadGeomSql =
-    simplifyTolerance > 0
-      ? `ST_AsMVTGeom(ST_SimplifyPreserveTopology(ST_Transform(re.geom, 3857), ${simplifyTolerance}), bounds.geom3857, 4096, 256, true)`
-      : `ST_AsMVTGeom(ST_Transform(re.geom, 3857), bounds.geom3857, 4096, 256, true)`;
-
-  let roadsMvtBuf: Buffer = Buffer.alloc(0);
-
-  if (!hasStreetOverrides) {
-    const roadsRes = await pool.query<{ mvt: Buffer | null }>(
-      `
-      WITH bounds AS (
-        SELECT
-          ST_TileEnvelope($1, $2, $3) AS geom3857,
-          ST_Transform(ST_TileEnvelope($1, $2, $3), 4326) AS geom4326
-      ),
-      road_rows AS (
-        SELECT
-          re.id,
-          re.name,
-          COALESCE(NULLIF(re.highway, ''), 'road') AS highway,
-          re.speed_kmh AS maxspeed,
-          re.is_toll AS toll,
-          re.is_ferry AS ferry,
-          re.osm_way_id,
-          ${roadGeomSql} AS geom
-        FROM road_edges re, bounds
-        WHERE re.dataset_id = $4
-          AND re.source < re.target
-          AND re.geom && bounds.geom4326
-          ${roadHighwayFilter}
-        LIMIT ${hasRoadFilter ? 8000 : 14000}
-      )
-      SELECT ST_AsMVT(road_rows, 'roads', 4096, 'geom') AS mvt
-      FROM road_rows
-      WHERE geom IS NOT NULL
-      `,
-      [z, x, y, datasetId],
-    );
-    roadsMvtBuf = roadsRes.rows[0]?.mvt ?? Buffer.alloc(0);
-  } else {
-    const rawRoadsRes = await pool.query<{
-      id: string;
-      osm_way_id: string | null;
-      name: string;
-      highway: string;
-      speed_kmh: number;
-      is_toll: boolean;
-      is_ferry: boolean;
-      x1: number;
-      y1: number;
-      x2: number;
-      y2: number;
-    }>(
-      `
-      WITH bounds AS (
-        SELECT ST_Transform(ST_TileEnvelope($1, $2, $3), 4326) AS geom4326
-      )
-      SELECT
-        re.id::text AS id,
-        re.osm_way_id::text AS osm_way_id,
-        re.name,
-        COALESCE(NULLIF(re.highway, ''), 'road') AS highway,
-        re.speed_kmh,
-        re.is_toll,
-        re.is_ferry,
-        ST_X(ST_StartPoint(re.geom)) AS x1,
-        ST_Y(ST_StartPoint(re.geom)) AS y1,
-        ST_X(ST_EndPoint(re.geom)) AS x2,
-        ST_Y(ST_EndPoint(re.geom)) AS y2
-      FROM road_edges re, bounds
-      WHERE re.dataset_id = $4
-        AND re.source < re.target
-        AND re.geom && bounds.geom4326
-        ${roadHighwayFilter}
-      LIMIT ${hasRoadFilter ? 8000 : 14000}
-      `,
-      [z, x, y, datasetId],
-    );
-
-    if (rawRoadsRes.rows.length > 0) {
-      const roadFeatures = rawRoadsRes.rows.map((r) => {
-        const wayId = r.osm_way_id ? Number(r.osm_way_id) : undefined;
-        return {
-          type: 'Feature' as const,
-          properties: {
-            name: customOverlayStore.resolveEdgeStreetName(r.name, wayId, r.x1, r.y1),
-            highway: r.highway || 'road',
-            maxspeed: r.speed_kmh,
-            toll: Boolean(r.is_toll),
-            ferry: Boolean(r.is_ferry),
-          },
-          geometry: {
-            type: 'LineString' as const,
-            coordinates: [
-              [r.x1, r.y1],
-              [r.x2, r.y2],
-            ],
-          },
-        };
-      });
-      const idx = new GeoJSONVT({ type: 'FeatureCollection', features: roadFeatures }, {
-        maxZoom: 18,
-        tolerance: 1,
-        extent: 4096,
-        buffer: 256,
-      });
-      const tile = idx.getTile(z, x, y);
-      if (tile) {
-        roadsMvtBuf = encodeVtPbfLayers({ roads: tile });
-      }
-    }
-  }
-
-  let poisMvtBuf: Buffer = Buffer.alloc(0);
-  if (z >= 4) {
-    const tileBbox = tile2LonLatBbox(z, x, y);
-    const pad = 0.02;
-    const osmRes = await pool.query<{
-      id: string;
-      osm_id: string;
-      osm_type: string;
-      name: string;
-      label: string;
-      lon: number;
-      lat: number;
-      layer: string;
-      street: string | null;
-      housenumber: string | null;
-      district: string | null;
-      city: string | null;
-      country: string | null;
-      category_group: string;
-      category_id: number;
-      category_name: string;
-      tags: Record<string, string>;
-    }>(
-      `
-      SELECT
-        id, osm_id::text AS osm_id, osm_type, name, label, lon, lat, layer,
-        street, housenumber, district, city, country,
-        category_group, category_id, category_name, tags
-      FROM locations
-      WHERE dataset_id = $1
-        AND layer = 'venue'
-        AND geom && ST_MakeEnvelope($2, $3, $4, $5, 4326)
-      LIMIT 1500
-      `,
-      [datasetId, tileBbox.minLon - pad, tileBbox.minLat - pad, tileBbox.maxLon + pad, tileBbox.maxLat + pad],
-    );
-
-    const osmPois = osmRes.rows.map((r) => ({
-      id: r.id,
-      osmId: Number(r.osm_id),
-      osmType: (r.osm_type === 'way' ? 'way' : 'node') as 'node' | 'way',
-      name: r.name,
-      label: r.label,
-      lon: r.lon,
-      lat: r.lat,
-      layer: r.layer,
-      street: r.street ?? undefined,
-      housenumber: r.housenumber ?? undefined,
-      district: r.district ?? undefined,
-      city: r.city ?? undefined,
-      country: r.country ?? undefined,
-      categoryGroup: r.category_group,
-      categoryId: r.category_id,
-      categoryName: r.category_name,
-      tags: r.tags ?? {},
-    }));
-
-    const mergedPois = customOverlayStore.mergePois(osmPois, {
-      bbox: [
-        [tileBbox.minLon - pad, tileBbox.minLat - pad],
-        [tileBbox.maxLon + pad, tileBbox.maxLat + pad],
-      ],
-    });
-
-    if (mergedPois.length > 0) {
-      const poiFeatures = mergedPois.slice(0, 1500).map((p) => ({
-        type: 'Feature' as const,
-        properties: {
-          id: p.id,
-          name: p.name,
-          category: p.categoryName,
-          categoryGroup: p.categoryGroup,
-          source: p.customSource ?? 'osm',
-          street: p.street ?? '',
-          city: p.city ?? '',
-        },
-        geometry: {
-          type: 'Point' as const,
-          coordinates: [p.lon, p.lat],
-        },
-      }));
-      const poiIdx = new GeoJSONVT({ type: 'FeatureCollection', features: poiFeatures }, {
-        maxZoom: 18,
-        tolerance: 0,
-        extent: 4096,
-        buffer: 128,
-      });
-      const tile = poiIdx.getTile(z, x, y);
-      if (tile) {
-        poisMvtBuf = encodeVtPbfLayers({ pois: tile });
-      }
-    }
-  }
-
-  let streetsMvtBuf: Buffer = Buffer.alloc(0);
-  if (z >= 5) {
-    const customStreets = customOverlayStore
-      .listStreets({ kind: 'all' })
-      .filter((s) => !s.isDeleted);
-    if (customStreets.length > 0) {
-      const streetFeatures = customStreets.map((s) => ({
-        type: 'Feature' as const,
-        properties: {
-          id: s.id,
-          name: s.name,
-          highway: s.highway,
-          source: s.recordKind,
-          city: s.city ?? '',
-        },
-        geometry: {
-          type: 'Point' as const,
-          coordinates: [s.lon, s.lat],
-        },
-      }));
-      const streetIdx = new GeoJSONVT({ type: 'FeatureCollection', features: streetFeatures }, {
-        maxZoom: 18,
-        tolerance: 0,
-        extent: 4096,
-        buffer: 128,
-      });
-      const tile = streetIdx.getTile(z, x, y);
-      if (tile) {
-        streetsMvtBuf = encodeVtPbfLayers({ streets: tile });
-      }
-    }
-  }
-
-  return Buffer.concat([roadsMvtBuf, poisMvtBuf, streetsMvtBuf]);
-}
-
 async function getDiskTileIndex(graph: RoutingGraphStore): Promise<DiskTileIndexBundle> {
   const key = `${graph.metadata.id}:${cacheStore.getOverlayVersion()}:${cacheStore.getStreetVersion()}`;
   if (cachedDiskIndex && cachedDiskIndex.key === key) {
@@ -939,7 +675,6 @@ function getBaseGeoLayers(z: number, x: number, y: number): Record<string, unkno
 
 export async function generateVectorTile(
   graph: RoutingGraphStore,
-  pool: Pool | null,
   z: number,
   x: number,
   y: number,
@@ -958,12 +693,6 @@ export async function generateVectorTile(
 
   if (!overlapsGraph) {
     return encodeVtPbfLayers(baseLayers);
-  }
-
-  if (pool && graph instanceof PostgresRoutingGraph) {
-    const baseBuf = encodeVtPbfLayers(baseLayers);
-    const pgBuf = await generatePostgisMvtTile(pool, graph.metadata.id, z, x, y);
-    return Buffer.concat([baseBuf, pgBuf]);
   }
 
   const bundle = await getDiskTileIndex(graph);

@@ -7,7 +7,6 @@ import { systemLogStore } from './logStore.ts';
 import { pmtilesService } from './pmtilesService.ts';
 import { requestStatsStore } from './requestStatsStore.ts';
 import type { SystemMetricsSnapshot } from './types.ts';
-import { probeValhallaStatus } from './valhallaClient.ts';
 
 interface HttpMetricSample {
   ts: number;
@@ -151,8 +150,7 @@ class MetricsCollector {
     const compileStatus = datasetManager.getCompileStatus();
     const statsSummary = requestStatsStore.getSummary(7);
     const logCounts = systemLogStore.getCountsByLevel();
-    const [valhallaStatus, pmtilesStatus, customLayersCount] = await Promise.all([
-      probeValhallaStatus().catch(() => undefined),
+    const [pmtilesStatus, customLayersCount] = await Promise.all([
       pmtilesService.getStatus().catch(() => undefined),
       customLayerStore.getCount().catch(() => 0),
     ]);
@@ -207,7 +205,6 @@ class MetricsCollector {
         postgisVersion: storageStatus.postgisVersion,
         pgroutingVersion: storageStatus.pgroutingVersion,
       },
-      valhalla: valhallaStatus,
       pmtiles: pmtilesStatus
         ? {
             activeFile: pmtilesStatus.activeFile,

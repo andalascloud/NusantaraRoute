@@ -465,13 +465,11 @@ export function MonitoringView({ authToken, userRole, onAuthExpired }: Monitorin
                         Mesin Routing &amp; PostGIS
                       </div>
                       <div className="mt-2 text-lg font-bold text-slate-900">
-                        {metrics.valhalla?.reachable
-                          ? 'Valhalla Direct PBF'
-                          : 'Disk CSR (Fallback)'}
+                        Disk CSR (Direct PBF)
                       </div>
                       <div className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums">
                         {metrics.storage.postgresUp
-                          ? `PostGIS ${metrics.storage.postgresPingMs ?? 0} ms`
+                          ? `PostGIS ${metrics.storage.postgresPingMs ?? 0} ms (POI & Layer)`
                           : 'PG nonaktif'}
                         <span aria-hidden="true"> · </span>
                         {metrics.cache.connected ? 'Redis Aktif' : 'LRU Memori'} (

@@ -15,6 +15,10 @@ class MinHeap<T> {
     return this.items.length;
   }
 
+  peekKey(): number {
+    return this.items.length > 0 ? this.items[0].key : Infinity;
+  }
+
   push(key: number, value: T): void {
     this.items.push({ key, value });
     this.bubbleUp(this.items.length - 1);
@@ -239,8 +243,38 @@ function turnInstruction(
   };
 }
 
+function makeNodeReader(graph: RoutingGraphStore) {
+  const cache = new Map<number, { lon: number; lat: number }>();
+  const hasSync = typeof graph.getNodeSync === 'function';
+  return {
+    readSyncOrCached(idx: number): { lon: number; lat: number } | null {
+      const hit = cache.get(idx);
+      if (hit) return hit;
+      if (hasSync) {
+        const n = graph.getNodeSync!(idx);
+        const pt = { lon: n.lon, lat: n.lat };
+        if (cache.size < 250000) cache.set(idx, pt);
+        return pt;
+      }
+      return null;
+    },
+    async read(idx: number): Promise<{ lon: number; lat: number }> {
+      const hit = cache.get(idx);
+      if (hit) return hit;
+      const n = hasSync ? graph.getNodeSync!(idx) : await graph.getNode(idx);
+      const pt = { lon: n.lon, lat: n.lat };
+      if (cache.size < 250000) cache.set(idx, pt);
+      return pt;
+    },
+  };
+}
+
+function getEdgesFast(graph: RoutingGraphStore, idx: number): GraphEdge[] | Promise<GraphEdge[]> {
+  return typeof graph.getEdgesSync === 'function' ? graph.getEdgesSync(idx) : graph.getEdges(idx);
+}
+
 /**
- * Finds the shortest path on the arterial+ferry overlay graph between two overlay nodes.
+ * Bi-Directional A* on the arterial+ferry overlay graph between two overlay nodes.
  */
 async function aStarOverlay(
   graph: RoutingGraphStore,
@@ -254,11 +288,10 @@ async function aStarOverlay(
   if (!ov) return null;
   if (startOv === endOv) return [];
 
-  const gScore = new Map<number, number>([[startOv, 0]]);
-  const prevEdge = new Map<number, OverlayEdge>();
-  const closed = new Set<number>();
+  const nodes = makeNodeReader(graph);
+  const startNode = await nodes.read(ov.overlayToFull[startOv]);
+  const endNode = await nodes.read(ov.overlayToFull[endOv]);
 
-  const endNode = await graph.getNode(ov.overlayToFull[endOv]);
   const maxHeuristicSpeedMps =
     preference === 'shortest'
       ? 1
@@ -268,53 +301,138 @@ async function aStarOverlay(
           ? 20 / 3.6
           : 95 / 3.6;
 
-  const heuristic = async (ovIdx: number): Promise<number> => {
-    const n = await graph.getNode(ov.overlayToFull[ovIdx]);
+  const hForward = async (ovIdx: number): Promise<number> => {
+    const fullId = ov.overlayToFull[ovIdx];
+    const cached = nodes.readSyncOrCached(fullId);
+    const n = cached ?? (await nodes.read(fullId));
     return haversineMeters(n.lon, n.lat, endNode.lon, endNode.lat) / maxHeuristicSpeedMps;
   };
 
-  const pq = new MinHeap<number>();
-  pq.push(await heuristic(startOv), startOv);
+  const hBackward = async (ovIdx: number): Promise<number> => {
+    const fullId = ov.overlayToFull[ovIdx];
+    const cached = nodes.readSyncOrCached(fullId);
+    const n = cached ?? (await nodes.read(fullId));
+    return haversineMeters(n.lon, n.lat, startNode.lon, startNode.lat) / maxHeuristicSpeedMps;
+  };
 
-  while (pq.size > 0) {
-    const popped = pq.pop();
-    if (!popped) break;
-    const u = popped.value;
+  const gF = new Map<number, number>([[startOv, 0]]);
+  const prevF = new Map<number, OverlayEdge>();
+  const closedF = new Set<number>();
+  const pqF = new MinHeap<number>();
+  pqF.push(await hForward(startOv), startOv);
 
-    if (u === endOv) {
-      const path: OverlayEdge[] = [];
-      let curr = endOv;
-      while (curr !== startOv) {
-        const e = prevEdge.get(curr);
-        if (!e) break;
-        path.push(e);
-        curr = e.fromOverlay;
+  const gB = new Map<number, number>([[endOv, 0]]);
+  const nextB = new Map<number, OverlayEdge>();
+  const closedB = new Set<number>();
+  const pqB = new MinHeap<number>();
+  const canBiDir = typeof ov.getIncomingOverlayEdges === 'function';
+  if (canBiDir) {
+    pqB.push(await hBackward(endOv), endOv);
+  }
+
+  let bestMu = Infinity;
+  let meetNode = -1;
+
+  while (pqF.size > 0 && (!canBiDir || pqB.size > 0 || meetNode !== -1)) {
+    if (meetNode !== -1) {
+      const topF = pqF.peekKey();
+      const topB = canBiDir ? pqB.peekKey() : Infinity;
+      if (topF >= bestMu && topB >= bestMu) {
+        break;
       }
-      path.reverse();
-      return path;
     }
 
-    if (closed.has(u)) continue;
-    closed.add(u);
+    const expandForward = !canBiDir || pqB.size === 0 || pqF.peekKey() <= pqB.peekKey();
 
-    const edges = ov.getOverlayEdges(u);
-    const uCost = gScore.get(u) ?? Infinity;
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i];
-      if (!isEdgeAllowed(e, profile, avoidFeatures)) continue;
-      if (closed.has(e.toOverlay)) continue;
+    if (expandForward) {
+      const popped = pqF.pop();
+      if (!popped) break;
+      const u = popped.value;
+      if (closedF.has(u)) continue;
+      closedF.add(u);
 
-      const w = edgeWeight(e, profile, preference);
-      const tentative = uCost + w;
-      if (tentative < (gScore.get(e.toOverlay) ?? Infinity)) {
-        gScore.set(e.toOverlay, tentative);
-        prevEdge.set(e.toOverlay, e);
-        pq.push(tentative + (await heuristic(e.toOverlay)), e.toOverlay);
+      const uCost = gF.get(u) ?? Infinity;
+      if (u === endOv && uCost < bestMu) {
+        bestMu = uCost;
+        meetNode = endOv;
+      }
+      if (uCost >= bestMu) continue;
+
+      const edges = ov.getOverlayEdges(u);
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (!isEdgeAllowed(e, profile, avoidFeatures)) continue;
+        if (closedF.has(e.toOverlay)) continue;
+
+        const tentative = uCost + edgeWeight(e, profile, preference);
+        if (tentative < (gF.get(e.toOverlay) ?? Infinity)) {
+          gF.set(e.toOverlay, tentative);
+          prevF.set(e.toOverlay, e);
+          const bCost = gB.get(e.toOverlay);
+          if (bCost !== undefined && tentative + bCost < bestMu) {
+            bestMu = tentative + bCost;
+            meetNode = e.toOverlay;
+          }
+          pqF.push(tentative + (await hForward(e.toOverlay)), e.toOverlay);
+        }
+      }
+    } else {
+      const popped = pqB.pop();
+      if (!popped) break;
+      const v = popped.value;
+      if (closedB.has(v)) continue;
+      closedB.add(v);
+
+      const vCost = gB.get(v) ?? Infinity;
+      if (v === startOv && vCost < bestMu) {
+        bestMu = vCost;
+        meetNode = startOv;
+      }
+      if (vCost >= bestMu) continue;
+
+      const inEdges = ov.getIncomingOverlayEdges!(v);
+      for (let i = 0; i < inEdges.length; i++) {
+        const e = inEdges[i];
+        if (!isEdgeAllowed(e, profile, avoidFeatures)) continue;
+        if (closedB.has(e.fromOverlay)) continue;
+
+        const tentative = vCost + edgeWeight(e, profile, preference);
+        if (tentative < (gB.get(e.fromOverlay) ?? Infinity)) {
+          gB.set(e.fromOverlay, tentative);
+          nextB.set(e.fromOverlay, e);
+          const fCost = gF.get(e.fromOverlay);
+          if (fCost !== undefined && fCost + tentative < bestMu) {
+            bestMu = fCost + tentative;
+            meetNode = e.fromOverlay;
+          }
+          pqB.push(tentative + (await hBackward(e.fromOverlay)), e.fromOverlay);
+        }
       }
     }
   }
 
-  return null;
+  if (meetNode === -1) return null;
+
+  const prefix: OverlayEdge[] = [];
+  let currF = meetNode;
+  while (currF !== startOv) {
+    const e = prevF.get(currF);
+    if (!e) break;
+    prefix.push(e);
+    currF = e.fromOverlay;
+  }
+  prefix.reverse();
+
+  const suffix: OverlayEdge[] = [];
+  let currB = meetNode;
+  while (currB !== endOv) {
+    const e = nextB.get(currB);
+    if (!e) break;
+    suffix.push(e);
+    currB = e.toOverlay;
+  }
+
+  return [...prefix, ...suffix];
 }
 
 /**
@@ -327,7 +445,7 @@ async function findNearestOverlayPortal(
   preference: 'fastest' | 'shortest' | 'recommended',
   avoidFeatures: string[],
   reverseMode: boolean,
-  maxExpansions = 4000,
+  maxExpansions = 8000,
 ): Promise<{ portalOverlayIdx: number; path: GraphEdge[] } | null> {
   const ov = graph.getOverlay();
   if (!ov) return null;
@@ -343,7 +461,9 @@ async function findNearestOverlayPortal(
   const pq = new MinHeap<number>();
   pq.push(0, startIdx);
 
+  const hasSync = typeof graph.getEdgesSync === 'function';
   let expansions = 0;
+
   while (pq.size > 0 && expansions < maxExpansions) {
     const popped = pq.pop();
     if (!popped) break;
@@ -367,13 +487,21 @@ async function findNearestOverlayPortal(
     }
 
     const uCost = dist.get(u) ?? Infinity;
-    const edges = await graph.getEdges(u);
-    for (const e of edges) {
+    const edges = hasSync ? graph.getEdgesSync!(u) : await graph.getEdges(u);
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      if (visited.has(e.to)) continue;
       if (reverseMode) {
-        // Verify reverse edge exists from e.to -> u
-        const revEdges = await graph.getEdges(e.to);
-        const matching = revEdges.find((re) => re.to === u && isEdgeAllowed(re, profile, avoidFeatures));
-        if (!matching || visited.has(e.to)) continue;
+        const revEdges = hasSync ? graph.getEdgesSync!(e.to) : await graph.getEdges(e.to);
+        let matching: GraphEdge | undefined;
+        for (let j = 0; j < revEdges.length; j++) {
+          const re = revEdges[j];
+          if (re.to === u && isEdgeAllowed(re, profile, avoidFeatures)) {
+            matching = re;
+            break;
+          }
+        }
+        if (!matching) continue;
         const nextCost = uCost + edgeWeight(matching, profile, preference);
         if (nextCost < (dist.get(e.to) ?? Infinity)) {
           dist.set(e.to, nextCost);
@@ -381,7 +509,7 @@ async function findNearestOverlayPortal(
           pq.push(nextCost, e.to);
         }
       } else {
-        if (!isEdgeAllowed(e, profile, avoidFeatures) || visited.has(e.to)) continue;
+        if (!isEdgeAllowed(e, profile, avoidFeatures)) continue;
         const nextCost = uCost + edgeWeight(e, profile, preference);
         if (nextCost < (dist.get(e.to) ?? Infinity)) {
           dist.set(e.to, nextCost);
@@ -396,7 +524,8 @@ async function findNearestOverlayPortal(
 }
 
 /**
- * Full-graph A* using sparse Maps (zero O(V) array allocation -> safe on 20M+ national nodes).
+ * Full-graph Bi-Directional A* using sparse Maps (zero O(V) allocation -> safe on 45M+ national nodes).
+ * Uses synchronous CSR accessors when supported to eliminate Promise microtask overhead.
  */
 async function aStarFullGraph(
   graph: RoutingGraphStore,
@@ -405,15 +534,16 @@ async function aStarFullGraph(
   profile: OrsProfile,
   preference: 'fastest' | 'shortest' | 'recommended' = 'fastest',
   avoidFeatures: string[] = [],
-  maxExpansions = 250000,
+  maxExpansions = 800000,
 ): Promise<GraphEdge[] | null> {
   if (startIdx === endIdx) return [];
 
-  const gScore = new Map<number, number>([[startIdx, 0]]);
-  const prevEdge = new Map<number, GraphEdge>();
-  const closed = new Set<number>();
+  const hasSyncNode = typeof graph.getNodeSync === 'function';
+  const hasSyncEdge = typeof graph.getEdgesSync === 'function';
+  const nodes = makeNodeReader(graph);
 
-  const endNode = await graph.getNode(endIdx);
+  const startNode = await nodes.read(startIdx);
+  const endNode = await nodes.read(endIdx);
   const maxHeuristicSpeedMps =
     preference === 'shortest'
       ? 1
@@ -423,60 +553,147 @@ async function aStarFullGraph(
           ? 20 / 3.6
           : 95 / 3.6;
 
-  const heuristic = async (idx: number): Promise<number> => {
-    const node = await graph.getNode(idx);
-    return haversineMeters(node.lon, node.lat, endNode.lon, endNode.lat) / maxHeuristicSpeedMps;
+  const hF = async (idx: number): Promise<number> => {
+    const n = hasSyncNode ? graph.getNodeSync!(idx) : await nodes.read(idx);
+    return haversineMeters(n.lon, n.lat, endNode.lon, endNode.lat) / maxHeuristicSpeedMps;
+  };
+  const hB = async (idx: number): Promise<number> => {
+    const n = hasSyncNode ? graph.getNodeSync!(idx) : await nodes.read(idx);
+    return haversineMeters(n.lon, n.lat, startNode.lon, startNode.lat) / maxHeuristicSpeedMps;
   };
 
-  const pq = new MinHeap<number>();
-  pq.push(await heuristic(startIdx), startIdx);
+  const gF = new Map<number, number>([[startIdx, 0]]);
+  const prevF = new Map<number, GraphEdge>();
+  const closedF = new Set<number>();
+  const pqF = new MinHeap<number>();
+  pqF.push(await hF(startIdx), startIdx);
 
+  const gB = new Map<number, number>([[endIdx, 0]]);
+  const nextB = new Map<number, GraphEdge>();
+  const closedB = new Set<number>();
+  const pqB = new MinHeap<number>();
+  pqB.push(await hB(endIdx), endIdx);
+
+  let bestMu = Infinity;
+  let meetNode = -1;
   let expansions = 0;
-  while (pq.size > 0 && expansions < maxExpansions) {
-    const popped = pq.pop();
-    if (!popped) break;
-    const u = popped.value;
 
-    if (u === endIdx) {
-      const path: GraphEdge[] = [];
-      let curr = endIdx;
-      while (curr !== startIdx) {
-        const e = prevEdge.get(curr);
-        if (!e) break;
-        path.push(e);
-        curr = e.from;
+  while (pqF.size > 0 && expansions < maxExpansions) {
+    if (meetNode !== -1) {
+      const topF = pqF.peekKey();
+      const topB = pqB.size > 0 ? pqB.peekKey() : Infinity;
+      if (topF >= bestMu && topB >= bestMu) {
+        break;
       }
-      path.reverse();
-      return path;
     }
 
-    if (closed.has(u)) continue;
-    closed.add(u);
-    expansions++;
+    const expandForward = pqB.size === 0 || pqF.peekKey() <= pqB.peekKey();
 
-    const uCost = gScore.get(u) ?? Infinity;
-    const edges = await graph.getEdges(u);
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i];
-      if (!isEdgeAllowed(e, profile, avoidFeatures)) continue;
-      if (closed.has(e.to)) continue;
+    if (expandForward) {
+      const popped = pqF.pop();
+      if (!popped) break;
+      const u = popped.value;
+      if (closedF.has(u)) continue;
+      closedF.add(u);
+      expansions++;
 
-      const tentative = uCost + edgeWeight(e, profile, preference);
-      if (tentative < (gScore.get(e.to) ?? Infinity)) {
-        gScore.set(e.to, tentative);
-        prevEdge.set(e.to, e);
-        pq.push(tentative + (await heuristic(e.to)), e.to);
+      const uCost = gF.get(u) ?? Infinity;
+      if (u === endIdx && uCost < bestMu) {
+        bestMu = uCost;
+        meetNode = endIdx;
+      }
+      if (uCost >= bestMu) continue;
+
+      const edges = hasSyncEdge ? graph.getEdgesSync!(u) : await getEdgesFast(graph, u);
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (!isEdgeAllowed(e, profile, avoidFeatures)) continue;
+        if (closedF.has(e.to)) continue;
+
+        const tentative = uCost + edgeWeight(e, profile, preference);
+        if (tentative < (gF.get(e.to) ?? Infinity)) {
+          gF.set(e.to, tentative);
+          prevF.set(e.to, e);
+          const bCost = gB.get(e.to);
+          if (bCost !== undefined && tentative + bCost < bestMu) {
+            bestMu = tentative + bCost;
+            meetNode = e.to;
+          }
+          pqF.push(tentative + (await hF(e.to)), e.to);
+        }
+      }
+    } else {
+      const popped = pqB.pop();
+      if (!popped) break;
+      const v = popped.value;
+      if (closedB.has(v)) continue;
+      closedB.add(v);
+      expansions++;
+
+      const vCost = gB.get(v) ?? Infinity;
+      if (v === startIdx && vCost < bestMu) {
+        bestMu = vCost;
+        meetNode = startIdx;
+      }
+      if (vCost >= bestMu) continue;
+
+      const edges = hasSyncEdge ? graph.getEdgesSync!(v) : await getEdgesFast(graph, v);
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (closedB.has(e.to)) continue;
+        const revEdges = hasSyncEdge ? graph.getEdgesSync!(e.to) : await getEdgesFast(graph, e.to);
+        let matching: GraphEdge | undefined;
+        for (let j = 0; j < revEdges.length; j++) {
+          const re = revEdges[j];
+          if (re.to === v && isEdgeAllowed(re, profile, avoidFeatures)) {
+            matching = re;
+            break;
+          }
+        }
+        if (!matching) continue;
+
+        const tentative = vCost + edgeWeight(matching, profile, preference);
+        if (tentative < (gB.get(e.to) ?? Infinity)) {
+          gB.set(e.to, tentative);
+          nextB.set(e.to, matching);
+          const fCost = gF.get(e.to);
+          if (fCost !== undefined && fCost + tentative < bestMu) {
+            bestMu = fCost + tentative;
+            meetNode = e.to;
+          }
+          pqB.push(tentative + (await hB(e.to)), e.to);
+        }
       }
     }
   }
 
-  return null;
+  if (meetNode === -1) return null;
+
+  const prefix: GraphEdge[] = [];
+  let currF = meetNode;
+  while (currF !== startIdx) {
+    const e = prevF.get(currF);
+    if (!e) break;
+    prefix.push(e);
+    currF = e.from;
+  }
+  prefix.reverse();
+
+  const suffix: GraphEdge[] = [];
+  let currB = meetNode;
+  while (currB !== endIdx) {
+    const e = nextB.get(currB);
+    if (!e) break;
+    suffix.push(e);
+    currB = e.to;
+  }
+
+  return [...prefix, ...suffix];
 }
 
 /**
  * Hierarchical router:
- * - Delegates directly to native pgRouting (PostGIS) when active.
- * - For Disk CSR > 25 km (or inter-island), routes on Arterial+Ferry Overlay with full-graph A* fallback.
+ * - For Disk CSR >= 5 km (or inter-island), routes on Arterial+Ferry Overlay with Bi-Directional full-graph A* fallback.
  */
 export async function findShortestPath(
   graph: RoutingGraphStore,
@@ -492,11 +709,12 @@ export async function findShortestPath(
     return graph.findShortestPathNative(startIdx, endIdx, profile, preference, avoidFeatures);
   }
 
-  const nStart = await graph.getNode(startIdx);
-  const nEnd = await graph.getNode(endIdx);
+  const hasSyncNode = typeof graph.getNodeSync === 'function';
+  const nStart = hasSyncNode ? graph.getNodeSync!(startIdx) : await graph.getNode(startIdx);
+  const nEnd = hasSyncNode ? graph.getNodeSync!(endIdx) : await graph.getNode(endIdx);
   const straightDist = haversineMeters(nStart.lon, nStart.lat, nEnd.lon, nEnd.lat);
 
-  if (straightDist > 25000 && graph.getOverlay() && !avoidFeatures.includes('highways')) {
+  if (straightDist > 5000 && graph.getOverlay() && !avoidFeatures.includes('highways')) {
     const pStart = await findNearestOverlayPortal(
       graph,
       startIdx,
@@ -670,7 +888,10 @@ export async function computeDirections(
       ) {
         allCoords.push([Number(firstEdge.fromLon.toFixed(6)), Number(firstEdge.fromLat.toFixed(6))]);
       } else {
-        const n0 = await graph.getNode(startIdx);
+        const n0 =
+          typeof graph.getNodeSync === 'function'
+            ? graph.getNodeSync(startIdx)
+            : await graph.getNode(startIdx);
         allCoords.push([Number(n0.lon.toFixed(6)), Number(n0.lat.toFixed(6))]);
       }
     }
@@ -693,20 +914,21 @@ export async function computeDirections(
     let currentStep: RawStep | null = null;
     let prevBearing: number | null = null;
     const isId = !lang.toLowerCase().startsWith('id') ? false : true;
+    const hasSyncNode = typeof graph.getNodeSync === 'function';
 
     for (let eIdx = 0; eIdx < edges.length; eIdx++) {
       const e = edges[eIdx];
       let fromLon = e.fromLon;
       let fromLat = e.fromLat;
       if (fromLon === undefined || fromLat === undefined) {
-        const fn = await graph.getNode(e.from);
+        const fn = hasSyncNode ? graph.getNodeSync!(e.from) : await graph.getNode(e.from);
         fromLon = fn.lon;
         fromLat = fn.lat;
       }
       let toLon = e.toLon;
       let toLat = e.toLat;
       if (toLon === undefined || toLat === undefined) {
-        const tn = await graph.getNode(e.to);
+        const tn = hasSyncNode ? graph.getNodeSync!(e.to) : await graph.getNode(e.to);
         toLon = tn.lon;
         toLat = tn.lat;
       }
@@ -820,7 +1042,7 @@ export async function computeDirections(
     assembleMs: Number(assembleMsAcc.toFixed(2)),
     edgeCount: totalEdgeCount,
     legs: snappedIndices.length - 1,
-    storageEngine: graph.findShortestPathNative ? 'postgres-pgrouting' : 'disk-csr',
+    storageEngine: 'disk-csr',
   });
 
   let minLon = Infinity;
@@ -853,9 +1075,7 @@ export async function computeDirections(
       language: lang,
     },
     engine: {
-      version: graph.findShortestPathNative
-        ? '8.1.0-nusantararoute-pgrouting'
-        : '8.1.0-nusantararoute-csr',
+      version: '8.2.0-nusantararoute-csr',
       build_date: graph.metadata.loadedAt,
       graph_date: graph.metadata.loadedAt,
     },
@@ -973,8 +1193,9 @@ export async function computeMatrix(
     distancesMatrix = nativeMatrix.distances.map((row) =>
       row.map((v) => (v !== null ? convertDistance(v, units) : null)),
     );
-  } else if (maxSpanMeters < 35000 && !graph.findShortestPathNative) {
-    // Fast bounded 1-to-Many Dijkstra with sparse Maps on local Disk CSR
+  } else if (maxSpanMeters < 20000) {
+    // Fast bounded 1-to-Many Dijkstra with sparse Maps on local Disk CSR (sync when supported)
+    const hasSyncEdge = typeof graph.getEdgesSync === 'function';
     const destNodeSet = new Set(destIndices.map((i) => snapped[i].nodeIndex));
     const cache = new Map<
       number,
@@ -992,7 +1213,7 @@ export async function computeMatrix(
       pq.push(0, srcNodeIdx);
 
       let foundTargets = 0;
-      const maxExpansions = 150000;
+      const maxExpansions = 250000;
       let expansions = 0;
 
       while (pq.size > 0 && expansions < maxExpansions) {
@@ -1010,8 +1231,9 @@ export async function computeMatrix(
 
         const uDur = durations.get(u) ?? Infinity;
         const uDist = distances.get(u) ?? Infinity;
-        const edges = await graph.getEdges(u);
-        for (const e of edges) {
+        const edges = hasSyncEdge ? graph.getEdgesSync!(u) : await graph.getEdges(u);
+        for (let i = 0; i < edges.length; i++) {
+          const e = edges[i];
           if (!isEdgeAllowed(e, profile)) continue;
           const altDur = uDur + edgeDurationSeconds(e, profile);
           if (altDur < (durations.get(e.to) ?? Infinity)) {
@@ -1039,18 +1261,139 @@ export async function computeMatrix(
       distancesMatrix.push(distRow);
     }
   } else {
-    // Hierarchical cross-island / national pairwise routing
+    // 1-to-Many Dijkstra on Arterial+Ferry Overlay with local full-graph fallback
+    const ov = graph.getOverlay();
+    const srcPortals = new Map<
+      number,
+      { portalOverlayIdx: number; dur: number; dist: number } | null
+    >();
+    const dstPortals = new Map<
+      number,
+      { portalOverlayIdx: number; dur: number; dist: number } | null
+    >();
+
+    if (ov) {
+      for (const sIdx of sourceIndices) {
+        const nodeIdx = snapped[sIdx].nodeIndex;
+        if (srcPortals.has(nodeIdx)) continue;
+        const p = await findNearestOverlayPortal(graph, nodeIdx, profile, 'fastest', [], false);
+        if (!p) {
+          srcPortals.set(nodeIdx, null);
+        } else {
+          let dur = 0;
+          let dist = 0;
+          for (const e of p.path) {
+            dur += edgeDurationSeconds(e, profile);
+            dist += e.distanceMeters;
+          }
+          srcPortals.set(nodeIdx, { portalOverlayIdx: p.portalOverlayIdx, dur, dist });
+        }
+      }
+
+      for (const dIdx of destIndices) {
+        const nodeIdx = snapped[dIdx].nodeIndex;
+        if (dstPortals.has(nodeIdx)) continue;
+        const p = await findNearestOverlayPortal(graph, nodeIdx, profile, 'fastest', [], true);
+        if (!p) {
+          dstPortals.set(nodeIdx, null);
+        } else {
+          let dur = 0;
+          let dist = 0;
+          for (const e of p.path) {
+            dur += edgeDurationSeconds(e, profile);
+            dist += e.distanceMeters;
+          }
+          dstPortals.set(nodeIdx, { portalOverlayIdx: p.portalOverlayIdx, dur, dist });
+        }
+      }
+    }
+
+    const destOvTargets = new Set<number>();
+    for (const p of dstPortals.values()) {
+      if (p) destOvTargets.add(p.portalOverlayIdx);
+    }
+
+    const ovDijkstraCache = new Map<
+      number,
+      { durations: Map<number, number>; distances: Map<number, number> }
+    >();
+
+    if (ov && destOvTargets.size > 0) {
+      for (const sPortal of srcPortals.values()) {
+        if (!sPortal) continue;
+        const startOv = sPortal.portalOverlayIdx;
+        if (ovDijkstraCache.has(startOv)) continue;
+
+        const durations = new Map<number, number>([[startOv, 0]]);
+        const distances = new Map<number, number>([[startOv, 0]]);
+        const visited = new Set<number>();
+        const pq = new MinHeap<number>();
+        pq.push(0, startOv);
+
+        let found = 0;
+        while (pq.size > 0) {
+          const popped = pq.pop();
+          if (!popped) break;
+          const u = popped.value;
+          if (visited.has(u)) continue;
+          visited.add(u);
+
+          if (destOvTargets.has(u)) {
+            found++;
+            if (found >= destOvTargets.size) break;
+          }
+
+          const uDur = durations.get(u) ?? Infinity;
+          const uDist = distances.get(u) ?? Infinity;
+          const edges = ov.getOverlayEdges(u);
+          for (let i = 0; i < edges.length; i++) {
+            const e = edges[i];
+            if (!isEdgeAllowed(e, profile)) continue;
+            const altDur = uDur + edgeDurationSeconds(e, profile);
+            if (altDur < (durations.get(e.toOverlay) ?? Infinity)) {
+              durations.set(e.toOverlay, altDur);
+              distances.set(e.toOverlay, uDist + e.distanceMeters);
+              pq.push(altDur, e.toOverlay);
+            }
+          }
+        }
+        ovDijkstraCache.set(startOv, { durations, distances });
+      }
+    }
+
     for (const sIdx of sourceIndices) {
       const durRow: (number | null)[] = [];
       const distRow: (number | null)[] = [];
+      const srcNode = snapped[sIdx].nodeIndex;
+      const sp = srcPortals.get(srcNode) ?? null;
+
       for (const dIdx of destIndices) {
-        const srcNode = snapped[sIdx].nodeIndex;
         const dstNode = snapped[dIdx].nodeIndex;
         if (srcNode === dstNode) {
           durRow.push(0);
           distRow.push(0);
           continue;
         }
+
+        const directDist = haversineMeters(
+          snapped[sIdx].location[0],
+          snapped[sIdx].location[1],
+          snapped[dIdx].location[0],
+          snapped[dIdx].location[1],
+        );
+
+        const dp = dstPortals.get(dstNode) ?? null;
+        if (directDist > 5000 && sp && dp) {
+          const ovRes = ovDijkstraCache.get(sp.portalOverlayIdx);
+          const ovDur = ovRes?.durations.get(dp.portalOverlayIdx);
+          const ovDist = ovRes?.distances.get(dp.portalOverlayIdx);
+          if (ovDur !== undefined && ovDist !== undefined) {
+            durRow.push(Number((sp.dur + ovDur + dp.dur).toFixed(1)));
+            distRow.push(convertDistance(sp.dist + ovDist + dp.dist, units));
+            continue;
+          }
+        }
+
         const edges = await findShortestPath(graph, srcNode, dstNode, profile, 'fastest');
         if (!edges) {
           durRow.push(null);
@@ -1093,9 +1436,7 @@ export async function computeMatrix(
         units,
       },
       engine: {
-        version: graph.computeMatrixNative
-          ? '8.1.0-nusantararoute-pgrouting'
-          : '8.1.0-nusantararoute-csr',
+        version: '8.2.0-nusantararoute-csr',
         build_date: graph.metadata.loadedAt,
         graph_date: graph.metadata.loadedAt,
       },

@@ -14,7 +14,7 @@ export type ConsoleService =
 export type NavTab = 'console' | 'datasets' | 'spatial' | 'monitoring' | 'docs' | 'qgis';
 
 export interface StorageStatus {
-  storageMode: 'postgres-pgrouting' | 'disk-csr';
+  storageMode: 'disk-csr';
   postgresConfigured: boolean;
   postgisVersion: string | null;
   pgroutingVersion: string | null;
@@ -414,7 +414,7 @@ export interface SystemMetricsSnapshot {
     totalRequestsAllTime: number;
   };
   storage: {
-    mode: 'postgres-pgrouting' | 'disk-csr';
+    mode: 'disk-csr';
     postgresUp: boolean;
     postgresPingMs: number | null;
     poolTotal: number;
@@ -423,7 +423,6 @@ export interface SystemMetricsSnapshot {
     postgisVersion: string | null;
     pgroutingVersion: string | null;
   };
-  valhalla?: ValhallaStatus;
   pmtiles?: {
     activeFile: string | null;
     basemapMode: 'pmtiles' | 'osm-raster';
@@ -448,17 +447,6 @@ export interface SystemMetricsSnapshot {
     warn: number;
     error: number;
   };
-}
-
-export interface ValhallaStatus {
-  configured: boolean;
-  url: string | null;
-  reachable: boolean;
-  activeEngine: 'valhalla' | 'disk-csr';
-  version: string | null;
-  tilesetLastModified: number | null;
-  latencyMs: number | null;
-  message: string;
 }
 
 export interface PmtilesFileInfo {
@@ -499,7 +487,7 @@ export interface LegacyRoutingTablesStatus {
   datasetsRowCount: number;
 }
 
-export type CustomLayerImportFormat = 'geojson' | 'shapefile-zip' | 'csv' | 'gpx' | 'kml';
+export type CustomLayerImportFormat = 'geojson';
 
 export interface CustomLayerRecord {
   id: string;
@@ -531,10 +519,6 @@ export interface CustomLayerPreviewResult {
   skipReasons: string[];
   bbox: [number, number, number, number] | null;
   propertyKeys: string[];
-  csvColumns?: string[];
-  detectedLatColumn?: string | null;
-  detectedLonColumn?: string | null;
-  detectedNameColumn?: string | null;
   sampleFeatures: Record<string, unknown>[];
   previewGeoJson: {
     type: 'FeatureCollection';

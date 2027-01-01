@@ -19,7 +19,6 @@ import type {
   PmtilesStatus,
   StorageStatus,
   UserRole,
-  ValhallaStatus,
 } from '../types/api';
 
 interface DatasetManagerViewProps {
@@ -87,7 +86,10 @@ export function DatasetManagerView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  const [valhallaStatus, setValhallaStatus] = useState<ValhallaStatus | null>(null);
+  const [engineInfo, setEngineInfo] = useState<{
+    postgisConnected: boolean;
+    customLayersCount: number;
+  } | null>(null);
   const [pmtilesStatus, setPmtilesStatus] = useState<PmtilesStatus | null>(null);
   const [legacyStatus, setLegacyStatus] = useState<LegacyRoutingTablesStatus | null>(null);
   const [confirmDropLegacy, setConfirmDropLegacy] = useState(false);
@@ -95,7 +97,6 @@ export function DatasetManagerView({
   const [switchingPmtiles, setSwitchingPmtiles] = useState<string | null>(null);
 
   const isAdmin = userRole === 'admin';
-  const isPostgres = storageStatus?.storageMode === 'postgres-pgrouting';
 
   const loadEngineAndPmtiles = useCallback(async () => {
     try {
@@ -105,8 +106,14 @@ export function DatasetManagerView({
         fetch('/api/pmtiles/status'),
       ]);
       if (engRes.ok) {
-        const engJson = (await engRes.json()) as { valhalla?: ValhallaStatus };
-        setValhallaStatus(engJson.valhalla ?? null);
+        const engJson = (await engRes.json()) as {
+          postgisConnected?: boolean;
+          customLayersCount?: number;
+        };
+        setEngineInfo({
+          postgisConnected: Boolean(engJson.postgisConnected),
+          customLayersCount: engJson.customLayersCount ?? 0,
+        });
       }
       if (pmRes.ok) {
         const pmJson = (await pmRes.json()) as PmtilesStatus;
@@ -383,29 +390,27 @@ export function DatasetManagerView({
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 pb-6">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              Mesin Routing Valhalla &amp; Basemap PMTiles
+              Dataset PBF (Disk CSR) &amp; Basemap PMTiles
             </h1>
             <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-              Routing, matrix, isochrones, snap, dan optimasi membaca{' '}
-              <code className="text-slate-900 font-medium">indonesia.osm.pbf</code> langsung via{' '}
-              <strong>Valhalla</strong> tanpa import graf ke PostGIS. Basemap vector tile disajikan
-              dari arsip lokal <code className="text-slate-900 font-medium">.pmtiles</code> dengan
-              fallback raster OSM. PostGIS kini khusus untuk Custom POI &amp; Custom Layer.
+              Routing, matrix, isochrones, snap, optimasi, dan geocode membaca{' '}
+              <code className="text-slate-900 font-medium">indonesia.osm.pbf</code> melalui indeks
+              disk CSR cepat tanpa impor graf ke PostGIS. Basemap vector tile memprioritaskan{' '}
+              <code className="text-slate-900 font-medium">indonesia.pmtiles</code> dengan fallback
+              raster OSM, dan PostGIS khusus untuk Custom POI &amp; Layer GeoJSON.
             </p>
             <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
               <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
                 <Server className="w-3.5 h-3.5 text-blue-600" />
-                <span>
-                  Mesin Routing Aktif:{' '}
-                  {valhallaStatus?.reachable
-                    ? `Valhalla Direct PBF (${valhallaStatus.version ?? 'aktif'})`
-                    : 'Fallback Disk CSR Lokal'}
-                </span>
+                <span>Mesin Routing Aktif: Disk CSR (Bi-Directional A* + Overlay Arteri)</span>
               </span>
               <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
                 <Database className="w-3.5 h-3.5 text-slate-500" />
                 <span>
-                  PostGIS: {storageStatus?.postgisVersion ? `Aktif (v${storageStatus.postgisVersion})` : 'Tidak terhubung'}
+                  PostGIS:{' '}
+                  {storageStatus?.postgisVersion
+                    ? `Aktif v${storageStatus.postgisVersion} (POI & GeoJSON)`
+                    : 'Tidak terhubung'}
                 </span>
               </span>
             </div>
@@ -448,13 +453,13 @@ export function DatasetManagerView({
           </div>
         )}
 
-        {/* Valhalla Status + PMTiles Archive Manager + Legacy PostGIS Cleanup */}
+        {/* Disk CSR Engine Status + PMTiles Archive Manager */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                 <Server className="w-4 h-4 text-blue-600" />
-                <span>Status Mesin Valhalla (Direct PBF)</span>
+                <span>Mesin Routing &amp; Geocode (Disk CSR)</span>
               </h2>
               <button
                 type="button"
@@ -467,35 +472,26 @@ export function DatasetManagerView({
             </div>
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="p-3 bg-slate-50 border border-slate-200 rounded">
-                <div className="text-slate-500">Koneksi</div>
-                <div
-                  className={`mt-0.5 font-semibold ${
-                    valhallaStatus?.reachable ? 'text-emerald-700' : 'text-amber-700'
-                  }`}
-                >
-                  {valhallaStatus?.reachable
-                    ? 'Terhubung (Valhalla)'
-                    : 'Fallback Disk CSR'}
+                <div className="text-slate-500">Arsitektur Graf</div>
+                <div className="mt-0.5 font-semibold text-emerald-700">
+                  Disk CSR + Overlay Arteri
                 </div>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded">
-                <div className="text-slate-500">Latensi Status</div>
+                <div className="text-slate-500">PostGIS (POI &amp; Layer)</div>
                 <div className="mt-0.5 font-semibold font-mono tabular-nums text-slate-900">
-                  {valhallaStatus?.latencyMs !== null && valhallaStatus?.latencyMs !== undefined
-                    ? `${valhallaStatus.latencyMs} ms`
-                    : '—'}
+                  {engineInfo?.postgisConnected
+                    ? `${engineInfo.customLayersCount} Layer GeoJSON`
+                    : 'Fallback Disk'}
                 </div>
               </div>
             </div>
             <p className="text-xs text-slate-600">
-              {valhallaStatus?.message ||
-                'Memeriksa status Valhalla... Pastikan container valhalla berjalan dan indonesia.osm.pbf ada di ./data/pbf/.'}
+              File <code className="font-mono text-slate-800">indonesia.osm.pbf</code> di{' '}
+              <code className="font-mono text-slate-800">data/pbf/</code> dideteksi otomatis saat
+              startup untuk kompilasi indeks biner cepat (routing, matrix 1-to-Many, geocode disk)
+              tanpa menyimpan graf jalan di PostgreSQL.
             </p>
-            {valhallaStatus?.url && (
-              <div className="text-[11px] font-mono text-slate-500">
-                VALHALLA_URL: {valhallaStatus.url}
-              </div>
-            )}
           </section>
 
           <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
@@ -575,8 +571,9 @@ export function DatasetManagerView({
                 <p className="text-xs text-slate-600 mt-0.5">
                   Tabel <code className="font-mono">road_nodes</code>,{' '}
                   <code className="font-mono">road_edges</code>, dan{' '}
-                  <code className="font-mono">locations</code> tidak lagi diperlukan sejak routing
-                  dipindahkan ke Valhalla. Tabel Custom POI &amp; Custom Layer tidak akan tersentuh.
+                  <code className="font-mono">locations</code> tidak lagi diperlukan karena routing
+                  dan geocode berjalan langsung di indeks disk CSR. Tabel Custom POI &amp; Layer
+                  GeoJSON tidak akan tersentuh.
                 </p>
               </div>
               {legacyStatus.postgresAvailable && legacyStatus.tables.some((t) => t.exists) && (
@@ -659,8 +656,7 @@ export function DatasetManagerView({
                   <>
                     <span aria-hidden="true">·</span>
                     <span>
-                      {isPostgres ? 'Estimasi Tabel DB' : 'Indeks CSR'}:{' '}
-                      {formatBytes(activeDataset.indexSizeBytes)}
+                      Indeks CSR: {formatBytes(activeDataset.indexSizeBytes)}
                     </span>
                   </>
                 )}
@@ -729,8 +725,7 @@ export function DatasetManagerView({
               <div className="flex items-center gap-2.5 min-w-0">
                 <Cpu className={`w-4 h-4 shrink-0 ${isCompiling ? 'text-blue-600 animate-pulse' : 'text-slate-600'}`} />
                 <span className="text-sm font-semibold text-slate-900 truncate">
-                  Kompilasi {isPostgres ? 'PostGIS + pgRouting' : 'Indeks Disk'}:{' '}
-                  {compileStatus.filename}
+                  Kompilasi Indeks Disk CSR: {compileStatus.filename}
                 </span>
               </div>
               <div className="flex items-center gap-3 shrink-0">
@@ -788,11 +783,11 @@ export function DatasetManagerView({
                     <span>Pemuatan Manual Folder Lokal Server</span>
                   </h2>
                   <p className="text-xs text-slate-600 mt-1">
-                    Letakkan file PBF berukuran besar ke folder{' '}
+                    Letakkan file PBF berukuran besar seperti{' '}
+                    <code className="text-blue-700 font-medium">indonesia.osm.pbf</code> ke folder{' '}
                     <code className="text-blue-700 font-medium">data/pbf/</code> (path server:{' '}
-                    <code className="text-slate-700">{pbfDirectory || 'data/pbf'}</code>), lalu
-                    pindai dan kompilasi menuju{' '}
-                    {isPostgres ? 'tabel PostgreSQL + PostGIS/pgRouting' : 'indeks disk CSR'}.
+                    <code className="text-slate-700">{pbfDirectory || 'data/pbf'}</code>) untuk
+                    auto-kompilasi saat startup atau kompilasi manual menuju indeks disk CSR.
                   </p>
                 </div>
                 <button
@@ -812,9 +807,7 @@ export function DatasetManagerView({
                     <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                       <th className="py-2.5 px-6">Nama File PBF</th>
                       <th className="py-2.5 px-4 text-right">Ukuran File</th>
-                      <th className="py-2.5 px-4">
-                        Status {isPostgres ? 'PostgreSQL / pgRouting' : 'Indeks Disk'}
-                      </th>
+                      <th className="py-2.5 px-4">Status Indeks Disk CSR</th>
                       <th className="py-2.5 px-6 text-right">Aksi</th>
                     </tr>
                   </thead>
@@ -850,9 +843,7 @@ export function DatasetManagerView({
                                 ? 'Sedang Mengompilasi...'
                                 : lf.isIndexed
                                   ? 'Kompilasi Ulang'
-                                  : isPostgres
-                                    ? 'Kompilasi ke PostGIS'
-                                    : 'Kompilasi Indeks Disk'}
+                                  : 'Kompilasi Indeks Disk'}
                             </button>
                           </td>
                         </tr>
@@ -921,9 +912,7 @@ export function DatasetManagerView({
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200">
             <h2 className="text-base font-semibold text-slate-900">
-              {isPostgres
-                ? 'Dataset Graf Tersimpan di PostgreSQL + PostGIS'
-                : 'Indeks Graf Tersedia di Disk'}
+              Indeks Graf Tersedia di Disk (CSR)
             </h2>
           </div>
 
@@ -933,9 +922,7 @@ export function DatasetManagerView({
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                   <th className="py-3 px-6">Nama Dataset</th>
                   <th className="py-3 px-4">File Sumber</th>
-                  <th className="py-3 px-4 text-right">
-                    {isPostgres ? 'Ukuran Tabel DB' : 'Indeks Disk'}
-                  </th>
+                  <th className="py-3 px-4 text-right">Indeks Disk</th>
                   <th className="py-3 px-4 text-right">Node Jalan</th>
                   <th className="py-3 px-4 text-right">Edge</th>
                   <th className="py-3 px-4 text-right">Feri</th>

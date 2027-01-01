@@ -123,8 +123,43 @@ function pointInPolygon(lon: number, lat: number, ring: [number, number][]): boo
 }
 
 export async function queryPois(graph: RoutingGraphStore, req: PoisRequest) {
+  let effectiveBbox = req.geometry?.bbox;
+  if (!effectiveBbox && req.geometry?.geojson) {
+    const gj = req.geometry.geojson;
+    if (gj.type === 'Point' && Array.isArray(gj.coordinates) && gj.coordinates.length >= 2) {
+      const [cLon, cLat] = gj.coordinates as [number, number];
+      const bufferM = Math.min(25000, Math.max(50, req.geometry.buffer ?? 2000));
+      const dLat = bufferM / 111000;
+      const dLon = bufferM / Math.max(20000, 111000 * Math.cos((cLat * Math.PI) / 180));
+      effectiveBbox = [
+        [cLon - dLon, cLat - dLat],
+        [cLon + dLon, cLat + dLat],
+      ];
+    } else if (gj.type === 'Polygon' && Array.isArray(gj.coordinates)) {
+      const ring = (gj.coordinates as [number, number][][])[0];
+      if (ring && ring.length >= 3) {
+        let minLon = Infinity;
+        let minLat = Infinity;
+        let maxLon = -Infinity;
+        let maxLat = -Infinity;
+        for (const pt of ring) {
+          if (pt[0] < minLon) minLon = pt[0];
+          if (pt[1] < minLat) minLat = pt[1];
+          if (pt[0] > maxLon) maxLon = pt[0];
+          if (pt[1] > maxLat) maxLat = pt[1];
+        }
+        if (Number.isFinite(minLon)) {
+          effectiveBbox = [
+            [minLon, minLat],
+            [maxLon, maxLat],
+          ];
+        }
+      }
+    }
+  }
+
   const poiRecords = await graph.getPois({
-    bbox: req.geometry?.bbox,
+    bbox: effectiveBbox,
     categoryIds: req.filters?.category_ids,
     categoryGroupIds: req.filters?.category_group_ids,
     names: req.filters?.name,

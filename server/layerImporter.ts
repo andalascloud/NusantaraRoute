@@ -1,6 +1,4 @@
 import path from 'node:path';
-import { gpx as gpxToGeoJson, kml as kmlToGeoJson } from '@tmcw/togeojson';
-import { DOMParser } from '@xmldom/xmldom';
 import type { CustomLayerImportFormat, CustomLayerPreviewResult } from './types.ts';
 
 export interface ParsedGeometryFeature {
@@ -26,9 +24,6 @@ export interface ParsedLayerImportResult {
 export interface ParseLayerOptions {
   buffer: Buffer;
   originalName: string;
-  latColumn?: string;
-  lonColumn?: string;
-  nameColumn?: string;
 }
 
 const ALLOWED_GEOMETRY_TYPES = new Set([
@@ -43,13 +38,7 @@ const ALLOWED_GEOMETRY_TYPES = new Set([
 export function detectImportFormat(originalName: string): CustomLayerImportFormat {
   const lower = path.basename(originalName).toLowerCase();
   if (lower.endsWith('.geojson') || lower.endsWith('.json')) return 'geojson';
-  if (lower.endsWith('.zip')) return 'shapefile-zip';
-  if (lower.endsWith('.csv')) return 'csv';
-  if (lower.endsWith('.gpx')) return 'gpx';
-  if (lower.endsWith('.kml')) return 'kml';
-  throw new Error(
-    'Format file tidak didukung. Gunakan GeoJSON (.geojson/.json), Shapefile ZIP (.zip), CSV (.csv), GPX (.gpx), atau KML (.kml).',
-  );
+  throw new Error('Format file tidak didukung. Gunakan file GeoJSON (.geojson atau .json).');
 }
 
 function isValidCoordPair(c: unknown): c is [number, number] {
@@ -135,7 +124,6 @@ function stripZAndValidateCoords(
     for (const poly of coords) {
       const cleaned = stripZAndValidateCoords('Polygon', poly, { ...bboxAcc });
       if (!cleaned) return null;
-      // update bboxAcc properly
       for (const ring of cleaned as [number, number][][]) {
         for (const [lon, lat] of ring) touch(lon, lat);
       }
@@ -158,69 +146,6 @@ function summarizeGeometryType(features: ParsedGeometryFeature[]): string {
   if (hasLine && !hasPt && !hasPoly) return 'LineString';
   if (hasPoly && !hasPt && !hasLine) return 'Polygon';
   return 'Mixed';
-}
-
-function parseCsvRows(text: string): { headers: string[]; rows: string[][] } {
-  const normalized = text.replace(/^\uFEFF/, '');
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < normalized.length; i++) {
-    const ch = normalized[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (normalized[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      row.push(field.trim());
-      field = '';
-    } else if (ch === '\r') {
-      if (normalized[i + 1] === '\n') i++;
-      row.push(field.trim());
-      if (row.some((v) => v.length > 0)) rows.push(row);
-      row = [];
-      field = '';
-    } else if (ch === '\n') {
-      row.push(field.trim());
-      if (row.some((v) => v.length > 0)) rows.push(row);
-      row = [];
-      field = '';
-    } else {
-      field += ch;
-    }
-  }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field.trim());
-    if (row.some((v) => v.length > 0)) rows.push(row);
-  }
-
-  if (rows.length === 0) return { headers: [], rows: [] };
-  const headers = rows[0].map((h, idx) => h || `col_${idx + 1}`);
-  return { headers, rows: rows.slice(1) };
-}
-
-function autoDetectColumn(headers: string[], candidates: string[]): string | null {
-  const lowerHeaders = headers.map((h) => ({ raw: h, lower: h.toLowerCase().trim() }));
-  for (const cand of candidates) {
-    const exact = lowerHeaders.find((h) => h.lower === cand);
-    if (exact) return exact.raw;
-  }
-  for (const cand of candidates) {
-    const partial = lowerHeaders.find((h) => h.lower.includes(cand));
-    if (partial) return partial.raw;
-  }
-  return null;
 }
 
 function sanitizeProperties(raw: unknown): Record<string, unknown> {
@@ -274,107 +199,21 @@ export async function parseCustomLayerFile(
   const format = detectImportFormat(safeName);
   const suggestedName =
     safeName
-      .replace(/\.(geojson|json|zip|csv|gpx|kml)$/i, '')
+      .replace(/\.(geojson|json)$/i, '')
       .replace(/[_-]+/g, ' ')
       .trim()
       .slice(0, 80) || 'Custom Layer';
 
-  let rawFeatures: Array<{ geometry?: unknown; properties?: unknown }> = [];
-  let csvColumns: string[] | undefined;
-  let detectedLatColumn: string | null | undefined;
-  let detectedLonColumn: string | null | undefined;
-  let detectedNameColumn: string | null | undefined;
-  const skipReasonsSet = new Set<string>();
-  let preSkipped = 0;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(options.buffer.toString('utf8'));
+  } catch {
+    throw new Error('File GeoJSON tidak valid atau gagal diparse sebagai JSON.');
+  }
 
-  if (format === 'geojson') {
-    const parsed = JSON.parse(options.buffer.toString('utf8'));
-    rawFeatures = extractRawFeatures(parsed);
-    if (rawFeatures.length === 0) {
-      throw new Error('File GeoJSON tidak berisi Feature atau geometri yang valid.');
-    }
-  } else if (format === 'shapefile-zip') {
-    const g = globalThis as unknown as { self?: typeof globalThis };
-    if (typeof g.self === 'undefined') {
-      g.self = globalThis;
-    }
-    const shpModule = await import('shpjs');
-    const shpFn = (shpModule.default ?? shpModule) as unknown as (
-      input: Buffer | ArrayBuffer | Uint8Array,
-    ) => Promise<unknown>;
-    const shpResult = await shpFn(options.buffer);
-    rawFeatures = extractRawFeatures(shpResult);
-    if (rawFeatures.length === 0) {
-      throw new Error('Arsip Shapefile ZIP tidak berisi file .shp/.dbf dengan fitur yang valid.');
-    }
-  } else if (format === 'csv') {
-    const { headers, rows } = parseCsvRows(options.buffer.toString('utf8'));
-    if (headers.length === 0 || rows.length === 0) {
-      throw new Error('File CSV kosong atau tidak memiliki header kolom.');
-    }
-    csvColumns = headers;
-    detectedLatColumn =
-      options.latColumn && headers.includes(options.latColumn)
-        ? options.latColumn
-        : autoDetectColumn(headers, ['lat', 'latitude', 'y', 'lintang']);
-    detectedLonColumn =
-      options.lonColumn && headers.includes(options.lonColumn)
-        ? options.lonColumn
-        : autoDetectColumn(headers, ['lon', 'lng', 'long', 'longitude', 'x', 'bujur']);
-    detectedNameColumn =
-      options.nameColumn && headers.includes(options.nameColumn)
-        ? options.nameColumn
-        : autoDetectColumn(headers, ['name', 'nama', 'title', 'label', 'lokasi', 'id']);
-
-    if (!detectedLatColumn || !detectedLonColumn) {
-      throw new Error(
-        `Kolom koordinat latitude/longitude belum terdeteksi otomatis. Kolom tersedia: ${headers.slice(0, 12).join(', ')}.`,
-      );
-    }
-
-    const latIdx = headers.indexOf(detectedLatColumn);
-    const lonIdx = headers.indexOf(detectedLonColumn);
-    const nameIdx = detectedNameColumn ? headers.indexOf(detectedNameColumn) : -1;
-
-    for (const r of rows) {
-      const latVal = Number((r[latIdx] ?? '').replace(',', '.'));
-      const lonVal = Number((r[lonIdx] ?? '').replace(',', '.'));
-      if (
-        !Number.isFinite(latVal) ||
-        !Number.isFinite(lonVal) ||
-        latVal < -90 ||
-        latVal > 90 ||
-        lonVal < -180 ||
-        lonVal > 180
-      ) {
-        preSkipped++;
-        skipReasonsSet.add('Koordinat lat/lon tidak valid atau di luar rentang');
-        continue;
-      }
-      const props: Record<string, unknown> = {};
-      headers.forEach((h, idx) => {
-        props[h] = r[idx] ?? '';
-      });
-      if (nameIdx >= 0 && r[nameIdx] && !props.name) {
-        props.name = r[nameIdx];
-      }
-      rawFeatures.push({
-        geometry: { type: 'Point', coordinates: [lonVal, latVal] },
-        properties: props,
-      });
-    }
-  } else if (format === 'gpx' || format === 'kml') {
-    const xmlText = options.buffer.toString('utf8');
-    const doc = new DOMParser({
-      onError: () => {
-        // tolerate minor XML warnings
-      },
-    }).parseFromString(xmlText, 'text/xml');
-    const converted = format === 'gpx' ? gpxToGeoJson(doc) : kmlToGeoJson(doc);
-    rawFeatures = extractRawFeatures(converted);
-    if (rawFeatures.length === 0) {
-      throw new Error(`File ${format.toUpperCase()} tidak memiliki fitur spasial yang dapat dibaca.`);
-    }
+  const rawFeatures = extractRawFeatures(parsed);
+  if (rawFeatures.length === 0) {
+    throw new Error('File GeoJSON tidak berisi Feature atau geometri yang valid.');
   }
 
   const MAX_FEATURES = 25000;
@@ -392,7 +231,8 @@ export async function parseCustomLayerFile(
   };
   const validFeatures: ParsedGeometryFeature[] = [];
   const propertyKeys = new Set<string>();
-  let skippedCount = preSkipped;
+  const skipReasonsSet = new Set<string>();
+  let skippedCount = 0;
 
   for (const raw of rawFeatures) {
     const geom = raw.geometry as { type?: string; coordinates?: unknown } | undefined;
@@ -425,7 +265,7 @@ export async function parseCustomLayerFile(
   }
 
   if (validFeatures.length === 0) {
-    throw new Error('Tidak ada fitur spasial valid yang berhasil diimpor dari file ini.');
+    throw new Error('Tidak ada fitur spasial valid yang berhasil diimpor dari file GeoJSON ini.');
   }
 
   const bbox: [number, number, number, number] | null = Number.isFinite(bboxAcc.minLon)
@@ -451,10 +291,6 @@ export async function parseCustomLayerFile(
       skipReasons: Array.from(skipReasonsSet),
       bbox,
       propertyKeys: Array.from(propertyKeys),
-      csvColumns,
-      detectedLatColumn,
-      detectedLonColumn,
-      detectedNameColumn,
       sampleFeatures: validFeatures.slice(0, 5) as unknown as Record<string, unknown>[],
       previewGeoJson: {
         type: 'FeatureCollection',

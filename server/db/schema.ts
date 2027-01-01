@@ -262,14 +262,14 @@ export async function ensurePostgisSchema(pool: Pool): Promise<{
   const verRes = await pool.query<{ postgis_ver: string }>(`
     SELECT PostGIS_Lib_Version() AS postgis_ver;
   `);
-  let pgrVer = 'nonaktif (Valhalla)';
+  let pgrVer = 'nonaktif (Disk CSR)';
   try {
     const pgrRes = await pool.query<{ pgr_ver: string }>('SELECT pgr_version() AS pgr_ver;');
     if (pgrRes.rows[0]?.pgr_ver) {
       pgrVer = `${pgrRes.rows[0].pgr_ver} (tidak dipakai routing)`;
     }
   } catch {
-    // pgRouting extension not installed; expected when Valhalla handles routing
+    // pgRouting extension not installed; routing runs directly on Disk CSR index
   }
   return {
     postgisVersion: verRes.rows[0]?.postgis_ver ?? 'unknown',

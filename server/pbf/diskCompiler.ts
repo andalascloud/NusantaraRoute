@@ -8,6 +8,7 @@ import type {
   OsmDatasetMetadata,
   SpatialLocationRecord,
 } from '../types.ts';
+import { buildLocationDiskIndexes } from './locIndex.ts';
 
 const EARTH_RADIUS_M = 6371000;
 export const OVERLAY_V2_MAGIC = 0x32564f00;
@@ -1793,6 +1794,16 @@ export async function compileOsmPbfToDiskIndex(options: {
       fs.closeSync(ovFinalFd);
     }
     await fs.promises.unlink(ovEdgesTmpPath).catch(() => undefined);
+
+    report({
+      phase: 'pass3_csr',
+      progressPercent: 98,
+      message: 'Membangun indeks disk geocode & grid POI nasional...',
+      processedWays: waysCount,
+      processedNodes: totalNodes,
+      ferryWays,
+    });
+    await buildLocationDiskIndexes(indexDir);
 
     // Compute total index size on disk
     const indexFiles = await fs.promises.readdir(indexDir);

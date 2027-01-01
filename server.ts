@@ -42,15 +42,6 @@ import type {
   UserRole,
 } from './server/types.ts';
 import { userStore } from './server/userStore.ts';
-import {
-  computeDirectionsValhalla,
-  computeIsochronesValhalla,
-  computeMatrixValhalla,
-  computeOptimizationValhalla,
-  computeSnapValhalla,
-  probeValhallaStatus,
-  shouldUseValhalla,
-} from './server/valhallaClient.ts';
 import { buildMapStyleJson, generateVectorTile } from './server/vectorTileService.ts';
 
 const PORT = 3000;
@@ -78,9 +69,7 @@ function assertProfile(raw: string): OrsProfile {
 }
 
 function getEngineVersion(): string {
-  return datasetManager.getStorageStatus().storageMode === 'postgres-pgrouting'
-    ? '8.1.0-nusantararoute-pgrouting'
-    : '8.1.0-nusantararoute-csr';
+  return '8.2.0-nusantararoute-csr';
 }
 
 function hashCacheKey(tag: string, payload: unknown): string {
@@ -113,10 +102,8 @@ function resolveLogService(category: ApiStatCategory): LogService {
 }
 
 function isRoutingTimeoutError(err: unknown): boolean {
-  const pgCode = (err as { code?: string } | null)?.code;
-  if (pgCode === '57014') return true;
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-  return msg.includes('batas waktu pgrouting') || msg.includes('statement timeout');
+  return msg.includes('statement timeout') || msg.includes('routing timeout');
 }
 
 function sendOrsError(res: express.Response, status: number, code: number, message: string) {
@@ -214,9 +201,8 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
       const coordinates = [parsePair(startStr), parsePair(endStr)];
       const graph = datasetManager.getActiveGraph();
 
-      const useValhalla = await shouldUseValhalla();
       const cacheKey = hashCacheKey('dir-get', {
-        engine: useValhalla ? 'valhalla' : 'disk-csr',
+        engine: 'disk-csr',
         ds: graph.metadata.id,
         profile,
         coordinates,
@@ -230,22 +216,15 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         return;
       }
 
-      let result: unknown;
-      if (useValhalla) {
-        const vRes = await computeDirectionsValhalla(profile, { coordinates, language }, 'geojson');
-        result = vRes.result;
-        res.locals.perfMeta = vRes.timing;
-      } else {
-        result = await computeDirections(
-          graph,
-          profile,
-          { coordinates, language },
-          'geojson',
-          (timing) => {
-            res.locals.perfMeta = timing;
-          },
-        );
-      }
+      const result = await computeDirections(
+        graph,
+        profile,
+        { coordinates, language },
+        'geojson',
+        (timing) => {
+          res.locals.perfMeta = timing;
+        },
+      );
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
@@ -276,9 +255,8 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         const profile = assertProfile(req.params.profile);
         const graph = datasetManager.getActiveGraph();
         const targetFormat = format === 'gpx' ? 'geojson' : format;
-        const useValhalla = await shouldUseValhalla();
         const cacheKey = hashCacheKey('dir-post', {
-          engine: useValhalla ? 'valhalla' : 'disk-csr',
+          engine: 'disk-csr',
           ds: graph.metadata.id,
           profile,
           format: targetFormat,
@@ -289,21 +267,15 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         if (result) {
           res.setHeader('X-Cache', 'HIT');
         } else {
-          if (useValhalla) {
-            const vRes = await computeDirectionsValhalla(profile, req.body ?? {}, targetFormat);
-            result = vRes.result;
-            res.locals.perfMeta = vRes.timing;
-          } else {
-            result = await computeDirections(
-              graph,
-              profile,
-              req.body ?? {},
-              targetFormat,
-              (timing) => {
-                res.locals.perfMeta = timing;
-              },
-            );
-          }
+          result = await computeDirections(
+            graph,
+            profile,
+            req.body ?? {},
+            targetFormat,
+            (timing) => {
+              res.locals.perfMeta = timing;
+            },
+          );
           await cacheStore.setJson('route', cacheKey, result, 300);
           res.setHeader('X-Cache', 'MISS');
         }
@@ -500,9 +472,8 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
     try {
       const profile = assertProfile(req.params.profile);
       const graph = datasetManager.getActiveGraph();
-      const useValhalla = await shouldUseValhalla();
       const cacheKey = hashCacheKey('matrix', {
-        engine: useValhalla ? 'valhalla' : 'disk-csr',
+        engine: 'disk-csr',
         ds: graph.metadata.id,
         profile,
         body: req.body ?? {},
@@ -514,9 +485,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         return;
       }
 
-      const result = useValhalla
-        ? await computeMatrixValhalla(profile, req.body ?? {})
-        : await computeMatrix(graph, profile, req.body ?? {});
+      const result = await computeMatrix(graph, profile, req.body ?? {});
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.json(result);
@@ -532,9 +501,8 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
     try {
       const profile = assertProfile(req.params.profile);
       const graph = datasetManager.getActiveGraph();
-      const useValhalla = await shouldUseValhalla();
       const cacheKey = hashCacheKey('iso', {
-        engine: useValhalla ? 'valhalla' : 'disk-csr',
+        engine: 'disk-csr',
         ds: graph.metadata.id,
         profile,
         body: req.body ?? {},
@@ -547,9 +515,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         return;
       }
 
-      const result = useValhalla
-        ? await computeIsochronesValhalla(profile, req.body ?? {})
-        : await computeIsochrones(graph, profile, req.body ?? {});
+      const result = await computeIsochrones(graph, profile, req.body ?? {});
       await cacheStore.setJson('route', cacheKey, result, 300);
       res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
@@ -576,53 +542,39 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
         const maxRadiusM = Number.isFinite(rawRadius) && rawRadius > 0 ? rawRadius : 5000;
         const graph = datasetManager.getActiveGraph();
 
-        const useValhalla = await shouldUseValhalla();
-        let snappedResults: (
+        const snappedResults: (
           | { location: [number, number]; name: string; snapped_distance: number }
           | null
-        )[];
-
-        if (useValhalla) {
-          const vSnap = await computeSnapValhalla(
-            profile,
-            locations as [number, number][],
-            maxRadiusM,
-          );
-          snappedResults = vSnap.locations;
-        } else {
-          snappedResults = [];
-          for (let i = 0; i < locations.length; i++) {
-            const pt = locations[i];
-            if (!Array.isArray(pt) || pt.length < 2) {
-              snappedResults.push(null);
-              continue;
-            }
-            const lon = Number(pt[0]);
-            const lat = Number(pt[1]);
-            if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
-              snappedResults.push(null);
-              continue;
-            }
-            const snap = await graph.snapToNearestNode(lon, lat, profile);
-            if (!snap || snap.distanceMeters > maxRadiusM) {
-              snappedResults.push(null);
-              continue;
-            }
-            const node = await graph.getNode(snap.nodeIndex);
-            const edges = await graph.getEdges(snap.nodeIndex);
-            const firstNamed = edges.find((e) => e.name && e.name !== 'Jalan Tanpa Nama');
-            snappedResults.push({
-              location: [Number(node.lon.toFixed(6)), Number(node.lat.toFixed(6))],
-              name: firstNamed?.name ?? '',
-              snapped_distance: Number(snap.distanceMeters.toFixed(2)),
-            });
+        )[] = [];
+        for (let i = 0; i < locations.length; i++) {
+          const pt = locations[i];
+          if (!Array.isArray(pt) || pt.length < 2) {
+            snappedResults.push(null);
+            continue;
           }
+          const lon = Number(pt[0]);
+          const lat = Number(pt[1]);
+          if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+            snappedResults.push(null);
+            continue;
+          }
+          const snap = await graph.snapToNearestNode(lon, lat, profile);
+          if (!snap || snap.distanceMeters > maxRadiusM) {
+            snappedResults.push(null);
+            continue;
+          }
+          const node = await graph.getNode(snap.nodeIndex);
+          const edges = await graph.getEdges(snap.nodeIndex);
+          const firstNamed = edges.find((e) => e.name && e.name !== 'Jalan Tanpa Nama');
+          snappedResults.push({
+            location: [Number(node.lon.toFixed(6)), Number(node.lat.toFixed(6))],
+            name: firstNamed?.name ?? '',
+            snapped_distance: Number(snap.distanceMeters.toFixed(2)),
+          });
         }
 
         const metadata = {
-          attribution: useValhalla
-            ? 'Valhalla Routing Engine | OpenStreetMap contributors'
-            : 'openrouteservice.org | OpenStreetMap contributors',
+          attribution: 'openrouteservice.org | OpenStreetMap contributors',
           service: 'snap',
           timestamp: Date.now(),
           query: {
@@ -633,7 +585,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
             ...(body.id !== undefined ? { id: body.id } : {}),
           },
           engine: {
-            version: useValhalla ? 'valhalla-direct-pbf' : getEngineVersion(),
+            version: getEngineVersion(),
             build_date: graph.metadata.loadedAt,
             graph_date: graph.metadata.loadedAt,
           },
@@ -675,10 +627,7 @@ function buildOrsRouter(options: { isSubMount?: boolean } = {}): express.Router 
   // 4. Optimization (VRP)
   const handleOptimization = async (req: express.Request, res: express.Response) => {
     try {
-      const useValhalla = await shouldUseValhalla();
-      const result = useValhalla
-        ? await computeOptimizationValhalla(req.body ?? {})
-        : await solveOptimization(datasetManager.getActiveGraph(), req.body ?? {});
+      const result = await solveOptimization(datasetManager.getActiveGraph(), req.body ?? {});
       res.json(result);
     } catch (err) {
       sendOrsError(res, 400, 5003, (err as Error).message);
@@ -1090,7 +1039,7 @@ async function startServer() {
         return;
       }
 
-      const tileBuf = await generateVectorTile(graph, datasetManager.getPgPool(), z, x, y);
+      const tileBuf = await generateVectorTile(graph, z, x, y);
       await cacheStore.setBuffer('tile', tileKey, tileBuf, 600);
       res.setHeader('X-Cache', 'MISS');
       res.setHeader('Content-Type', 'application/vnd.mapbox-vector-tile');
@@ -1928,13 +1877,12 @@ async function startServer() {
   // =========================================================================
   app.get('/api/engine/status', requireAuth, async (_req, res) => {
     try {
-      const [valhalla, pmtiles, customLayersCount] = await Promise.all([
-        probeValhallaStatus(),
+      const [pmtiles, customLayersCount] = await Promise.all([
         pmtilesService.getStatus(),
         customLayerStore.getCount(),
       ]);
       res.json({
-        valhalla,
+        engine: 'disk-csr',
         storage: datasetManager.getStorageStatus(),
         postgisConnected: Boolean(datasetManager.getPgPool()),
         pmtiles: {
@@ -2113,9 +2061,6 @@ async function startServer() {
         const parsed = await parseCustomLayerFile({
           buffer: file.buffer,
           originalName: file.originalname,
-          latColumn: typeof req.body?.latColumn === 'string' ? req.body.latColumn : undefined,
-          lonColumn: typeof req.body?.lonColumn === 'string' ? req.body.lonColumn : undefined,
-          nameColumn: typeof req.body?.nameColumn === 'string' ? req.body.nameColumn : undefined,
         });
         res.json({ preview: parsed.preview });
       } catch (err) {
@@ -2132,15 +2077,12 @@ async function startServer() {
       try {
         const file = req.file;
         if (!file) {
-          res.status(400).json({ error: 'Pilih file layer untuk diimpor.' });
+          res.status(400).json({ error: 'Pilih file GeoJSON untuk diimpor.' });
           return;
         }
         const parsed = await parseCustomLayerFile({
           buffer: file.buffer,
           originalName: file.originalname,
-          latColumn: typeof req.body?.latColumn === 'string' ? req.body.latColumn : undefined,
-          lonColumn: typeof req.body?.lonColumn === 'string' ? req.body.lonColumn : undefined,
-          nameColumn: typeof req.body?.nameColumn === 'string' ? req.body.nameColumn : undefined,
         });
         const name =
           typeof req.body?.name === 'string' && req.body.name.trim().length > 0

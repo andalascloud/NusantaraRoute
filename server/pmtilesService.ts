@@ -209,10 +209,20 @@ class PmtilesService {
     let activeFile: string | null = null;
     if (this.selectedFile === '__osm_raster__') {
       activeFile = null;
-    } else if (this.selectedFile && validFiles.some((f) => f.filename === this.selectedFile)) {
-      activeFile = this.selectedFile;
-    } else if (validFiles.length > 0 && this.selectedFile !== '__osm_raster__') {
-      activeFile = validFiles[0].filename;
+    } else if (this.selectedFile) {
+      const matchedSelected =
+        validFiles.find((f) => f.filename === this.selectedFile) ??
+        validFiles.find((f) => f.filename.toLowerCase() === this.selectedFile!.toLowerCase());
+      if (matchedSelected) {
+        activeFile = matchedSelected.filename;
+      }
+    }
+
+    if (!activeFile && this.selectedFile !== '__osm_raster__' && validFiles.length > 0) {
+      const indonesiaFile = validFiles.find(
+        (f) => f.filename.toLowerCase() === 'indonesia.pmtiles',
+      );
+      activeFile = (indonesiaFile ?? validFiles[0]).filename;
     }
 
     for (const f of files) {

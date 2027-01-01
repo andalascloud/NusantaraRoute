@@ -454,7 +454,7 @@ export interface SystemMetricsSnapshot {
     totalRequestsAllTime: number;
   };
   storage: {
-    mode: 'postgres-pgrouting' | 'disk-csr';
+    mode: 'disk-csr';
     postgresUp: boolean;
     postgresPingMs: number | null;
     poolTotal: number;
@@ -463,7 +463,6 @@ export interface SystemMetricsSnapshot {
     postgisVersion: string | null;
     pgroutingVersion: string | null;
   };
-  valhalla?: ValhallaStatus;
   pmtiles?: {
     activeFile: string | null;
     basemapMode: 'pmtiles' | 'osm-raster';
@@ -488,17 +487,6 @@ export interface SystemMetricsSnapshot {
     warn: number;
     error: number;
   };
-}
-
-export interface ValhallaStatus {
-  configured: boolean;
-  url: string | null;
-  reachable: boolean;
-  activeEngine: 'valhalla' | 'disk-csr';
-  version: string | null;
-  tilesetLastModified: number | null;
-  latencyMs: number | null;
-  message: string;
 }
 
 export interface PmtilesFileInfo {
@@ -539,7 +527,7 @@ export interface LegacyRoutingTablesStatus {
   datasetsRowCount: number;
 }
 
-export type CustomLayerImportFormat = 'geojson' | 'shapefile-zip' | 'csv' | 'gpx' | 'kml';
+export type CustomLayerImportFormat = 'geojson';
 
 export interface CustomLayerRecord {
   id: string;
@@ -571,10 +559,6 @@ export interface CustomLayerPreviewResult {
   skipReasons: string[];
   bbox: [number, number, number, number] | null;
   propertyKeys: string[];
-  csvColumns?: string[];
-  detectedLatColumn?: string | null;
-  detectedLonColumn?: string | null;
-  detectedNameColumn?: string | null;
   sampleFeatures: Record<string, unknown>[];
   previewGeoJson: {
     type: 'FeatureCollection';
@@ -588,6 +572,8 @@ export interface RoutingGraphStore {
   edgeCount: number;
   getNode(index: number): Promise<GraphNode>;
   getEdges(index: number): Promise<GraphEdge[]>;
+  getNodeSync?(index: number): GraphNode;
+  getEdgesSync?(index: number): GraphEdge[];
   snapToNearestNode(
     lon: number,
     lat: number,
@@ -676,6 +662,7 @@ export interface OverlayGraphData {
   overlayToFull: Uint32Array;
   findOverlayIndex(fullNodeId: number): number;
   getOverlayEdges(ovIdx: number): OverlayEdge[];
+  getIncomingOverlayEdges?(ovIdx: number): OverlayEdge[];
 }
 
 export interface DirectionsRequest {

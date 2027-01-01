@@ -23,10 +23,6 @@ interface CustomLayersPanelProps {
 
 const FORMAT_LABELS: Record<string, string> = {
   geojson: 'GeoJSON',
-  'shapefile-zip': 'Shapefile ZIP',
-  csv: 'CSV',
-  gpx: 'GPX',
-  kml: 'KML',
 };
 
 const COLOR_PRESETS = [
@@ -62,9 +58,6 @@ export function CustomLayersPanel({
   const [layerOpacity, setLayerOpacity] = useState(0.72);
   const [layerLineWidth, setLayerLineWidth] = useState(2.5);
   const [layerPointRadius, setLayerPointRadius] = useState(6);
-  const [latColumn, setLatColumn] = useState('');
-  const [lonColumn, setLonColumn] = useState('');
-  const [nameColumn, setNameColumn] = useState('');
 
   // Edit & Delete confirmation state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -109,19 +102,13 @@ export function CustomLayersPanel({
   }, [loadLayers]);
 
   const requestPreview = useCallback(
-    async (
-      file: File,
-      overrides?: { latCol?: string; lonCol?: string; nameCol?: string },
-    ) => {
+    async (file: File) => {
       setPreviewLoading(true);
       setErrorMsg(null);
       setSuccessMsg(null);
       try {
         const fd = new FormData();
         fd.append('file', file);
-        if (overrides?.latCol) fd.append('latColumn', overrides.latCol);
-        if (overrides?.lonCol) fd.append('lonColumn', overrides.lonCol);
-        if (overrides?.nameCol) fd.append('nameColumn', overrides.nameCol);
 
         const res = await fetch('/api/custom-layers/preview', {
           method: 'POST',
@@ -137,13 +124,10 @@ export function CustomLayersPanel({
           error?: string;
         };
         if (!res.ok || !json.preview) {
-          throw new Error(json.error || 'Gagal mempratinjau file spasial.');
+          throw new Error(json.error || 'Gagal mempratinjau file GeoJSON.');
         }
         setPreview(json.preview);
         setLayerName(json.preview.suggestedName);
-        if (json.preview.detectedLatColumn) setLatColumn(json.preview.detectedLatColumn);
-        if (json.preview.detectedLonColumn) setLonColumn(json.preview.detectedLonColumn);
-        if (json.preview.detectedNameColumn) setNameColumn(json.preview.detectedNameColumn);
       } catch (err) {
         setPreview(null);
         setErrorMsg((err as Error).message);
@@ -157,9 +141,6 @@ export function CustomLayersPanel({
   const handleFileChange = (file: File | null) => {
     setSelectedFile(file);
     setPreview(null);
-    setLatColumn('');
-    setLonColumn('');
-    setNameColumn('');
     setLayerDesc('');
     if (file) {
       void requestPreview(file);
@@ -181,11 +162,6 @@ export function CustomLayersPanel({
       fd.append('opacity', String(layerOpacity));
       fd.append('lineWidth', String(layerLineWidth));
       fd.append('pointRadius', String(layerPointRadius));
-      if (preview.format === 'csv') {
-        if (latColumn) fd.append('latColumn', latColumn);
-        if (lonColumn) fd.append('lonColumn', lonColumn);
-        if (nameColumn) fd.append('nameColumn', nameColumn);
-      }
 
       const res = await fetch('/api/custom-layers/import', {
         method: 'POST',
@@ -325,10 +301,10 @@ export function CustomLayersPanel({
         <div>
           <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
             <Layers className="w-4 h-4 text-blue-600" />
-            <span>Impor Custom Layer Spasial</span>
+            <span>Impor Custom Layer GeoJSON</span>
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Mendukung GeoJSON, Shapefile ZIP (.shp), CSV (lat/lon), GPX, dan KML · Penyimpanan:{' '}
+            Simpan layer GeoJSON terpisah (Point, LineString, Polygon) · Penyimpanan:{' '}
             <strong className="text-slate-700">
               {storageBackend === 'postgis' ? 'PostGIS (ST_GeomFromGeoJSON)' : 'Fallback Disk Lokal'}
             </strong>
@@ -347,31 +323,30 @@ export function CustomLayersPanel({
         </div>
       )}
 
-      {/* Multi-format File Importer */}
+      {/* GeoJSON File Importer */}
       <form
         onSubmit={handleImportSubmit}
         className="border border-slate-200 rounded-lg p-4 bg-slate-50/60 space-y-3"
       >
         <div>
           <label className="block text-xs font-medium text-slate-700 mb-1.5">
-            Pilih File Spasial (maks. 25 MB)
+            Pilih File GeoJSON (maks. 25 MB)
           </label>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".geojson,.json,.zip,.csv,.gpx,.kml"
+            accept=".geojson,.json"
             onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
             className="block w-full text-xs text-slate-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border file:border-slate-300 file:text-xs file:font-medium file:bg-white file:text-slate-700 hover:file:bg-slate-50 border border-slate-300 rounded-md p-1 bg-white cursor-pointer"
           />
           <p className="mt-1 text-[11px] text-slate-500">
-            Format: <code>.geojson</code>, <code>.json</code>, <code>.zip</code> (Shapefile),{' '}
-            <code>.csv</code>, <code>.gpx</code>, <code>.kml</code>
+            Mendukung file <code>.geojson</code> dan <code>.json</code> (FeatureCollection, Feature, atau Geometry)
           </p>
         </div>
 
         {previewLoading && (
           <div className="text-xs text-blue-700 font-medium">
-            Memvalidasi geometri &amp; membaca pratinjau file...
+            Memvalidasi geometri &amp; membaca pratinjau GeoJSON...
           </div>
         )}
 
@@ -397,83 +372,7 @@ export function CustomLayersPanel({
               </div>
             </div>
 
-            {preview.format === 'csv' && preview.csvColumns && preview.csvColumns.length > 0 && (
-              <div className="grid grid-cols-3 gap-2 bg-white border border-slate-200 rounded p-2.5">
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Kolom Latitude</label>
-                  <select
-                    value={latColumn}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      setLatColumn(v);
-                      if (selectedFile) {
-                        void requestPreview(selectedFile, {
-                          latCol: v,
-                          lonCol: lonColumn,
-                          nameCol: nameColumn,
-                        });
-                      }
-                    }}
-                    className="w-full text-xs border border-slate-300 rounded px-1.5 py-1 bg-white"
-                  >
-                    {preview.csvColumns.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Kolom Longitude</label>
-                  <select
-                    value={lonColumn}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      setLonColumn(v);
-                      if (selectedFile) {
-                        void requestPreview(selectedFile, {
-                          latCol: latColumn,
-                          lonCol: v,
-                          nameCol: nameColumn,
-                        });
-                      }
-                    }}
-                    className="w-full text-xs border border-slate-300 rounded px-1.5 py-1 bg-white"
-                  >
-                    {preview.csvColumns.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Kolom Label</label>
-                  <select
-                    value={nameColumn}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      setNameColumn(v);
-                      if (selectedFile) {
-                        void requestPreview(selectedFile, {
-                          latCol: latColumn,
-                          lonCol: lonColumn,
-                          nameCol: v,
-                        });
-                      }
-                    }}
-                    className="w-full text-xs border border-slate-300 rounded px-1.5 py-1 bg-white"
-                  >
-                    <option value="">(Otomatis)</option>
-                    {preview.csvColumns.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
+
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
@@ -606,7 +505,7 @@ export function CustomLayersPanel({
           <div className="text-xs text-slate-500 py-4 text-center">Memuat custom layer...</div>
         ) : layers.length === 0 ? (
           <div className="border border-dashed border-slate-300 rounded-lg p-6 text-center text-xs text-slate-500">
-            Belum ada custom layer. Unggah file GeoJSON, Shapefile ZIP, CSV, GPX, atau KML di atas.
+            Belum ada custom layer. Unggah file GeoJSON (.geojson atau .json) di atas.
           </div>
         ) : (
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white overflow-hidden">

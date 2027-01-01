@@ -373,7 +373,9 @@ export async function computeIsochrones(
         samplesByRange.set(k, v);
       }
     } else {
-      const startNodeData = await graph.getNode(startNode);
+      const hasSyncNode = typeof graph.getNodeSync === 'function';
+      const hasSyncEdge = typeof graph.getEdgesSync === 'function';
+      const startNodeData = hasSyncNode ? graph.getNodeSync!(startNode) : await graph.getNode(startNode);
       centerCoord = [
         Number(startNodeData.lon.toFixed(6)),
         Number(startNodeData.lat.toFixed(6)),
@@ -385,7 +387,7 @@ export async function computeIsochrones(
       pq.push(0, startNode);
 
       const reachableEdges: { edge: GraphEdge; minCost: number; maxCost: number }[] = [];
-      const maxExpansions = 150000;
+      const maxExpansions = 250000;
       let expansions = 0;
 
       while (pq.size > 0 && expansions < maxExpansions) {
@@ -399,11 +401,19 @@ export async function computeIsochrones(
         const uCost = costs.get(u) ?? Infinity;
         if (uCost > maxRange) break;
 
-        const edges = await graph.getEdges(u);
-        for (const e of edges) {
+        const edges = hasSyncEdge ? graph.getEdgesSync!(u) : await graph.getEdges(u);
+        for (let i = 0; i < edges.length; i++) {
+          const e = edges[i];
           if (locationType === 'destination') {
-            const revEdges = await graph.getEdges(e.to);
-            const rev = revEdges.find((re) => re.to === u && isEdgeAllowed(re, profile));
+            const revEdges = hasSyncEdge ? graph.getEdgesSync!(e.to) : await graph.getEdges(e.to);
+            let rev: GraphEdge | undefined;
+            for (let j = 0; j < revEdges.length; j++) {
+              const re = revEdges[j];
+              if (re.to === u && isEdgeAllowed(re, profile)) {
+                rev = re;
+                break;
+              }
+            }
             if (!rev) continue;
             const stepCost =
               rangeType === 'distance' ? rev.distanceMeters : edgeDurationSeconds(rev, profile);
@@ -434,15 +444,19 @@ export async function computeIsochrones(
 
         for (const [nodeIdx, cVal] of costs.entries()) {
           if (cVal <= rVal) {
-            const n = await graph.getNode(nodeIdx);
+            const n = hasSyncNode ? graph.getNodeSync!(nodeIdx) : await graph.getNode(nodeIdx);
             samples.push({ lon: n.lon, lat: n.lat });
           }
         }
 
         for (const item of reachableEdges) {
           if (item.minCost <= rVal) {
-            const fromNode = await graph.getNode(item.edge.from);
-            const toNode = await graph.getNode(item.edge.to);
+            const fromNode = hasSyncNode
+              ? graph.getNodeSync!(item.edge.from)
+              : await graph.getNode(item.edge.from);
+            const toNode = hasSyncNode
+              ? graph.getNodeSync!(item.edge.to)
+              : await graph.getNode(item.edge.to);
             const edgeCostSpan = Math.max(0.001, item.maxCost - item.minCost);
             const frac = Math.min(1, (rVal - item.minCost) / edgeCostSpan);
             const steps = Math.max(1, Math.min(8, Math.ceil((item.edge.distanceMeters * frac) / 60)));
@@ -527,9 +541,7 @@ export async function computeIsochrones(
         location_type: locationType,
       },
       engine: {
-        version: graph.computeIsochroneSamplesNative
-          ? '8.1.0-nusantararoute-pgrouting'
-          : '8.1.0-nusantararoute-csr',
+        version: '8.2.0-nusantararoute-csr',
         build_date: graph.metadata.loadedAt,
         graph_date: graph.metadata.loadedAt,
       },
